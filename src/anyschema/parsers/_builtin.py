@@ -167,14 +167,14 @@ def parse_enum_values(
     """Parse the values of an `Enum`, a `Literal` or a JSON Schema `enum`/`const`.
 
     Strings give an `Enum` dtype (Narwhals `Enum` categories must be strings), ints the smallest int dtype that
-    fits them, and any other type its own dtype. `None` is not special here: callers drop it first.
+    fits them, and any other type its own dtype.
 
     Arguments:
         pipeline: The pipeline that parses the type of non-string, non-int values.
-        values: The values.
+        values: The values, without `None`.
         source: The type or schema the values come from, for the error message.
-        constraints: Constraints passed on to the pipeline.
-        metadata: Metadata passed on to the pipeline.
+        constraints: Constraints associated with the type.
+        metadata: Custom metadata dictionary.
 
     Returns:
         The Narwhals dtype of the values.

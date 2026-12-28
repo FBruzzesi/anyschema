@@ -3,12 +3,12 @@ from __future__ import annotations
 from collections import Counter
 from collections.abc import Mapping
 from dataclasses import fields as dc_fields
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, get_origin
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, cast, get_origin
 
 from typing_extensions import get_type_hints
 
 from anyschema._dependencies import is_jsonschema
-from anyschema._jsonschema import allows_null, extract_field_metadata, inline_refs
+from anyschema._jsonschema import RefInliner, allows_null, extract_field_metadata, is_subschema_mapping
 from anyschema._metadata import get_anyschema_value_by_key, set_anyschema_meta
 
 if TYPE_CHECKING:
@@ -40,20 +40,22 @@ __all__ = (
 def jsonschema_adapter(spec: JsonSchema) -> FieldSpecIterable:
     """Adapter for JSON Schema objects, such as the output of `pydantic.BaseModel.model_json_schema()`.
 
-    Each property is yielded with its subschema as the field type, with every local, non-recursive `$ref` inlined,
-    for [`JsonSchemaStep`][anyschema.parsers.JsonSchemaStep] to convert.
+    Each property is yielded with its subschema as the field type, with its local `$ref`s inlined, for
+    [`JsonSchemaStep`][anyschema.parsers.JsonSchemaStep] to convert.
+
+    A `$ref` to a recursive definition, such as a tree node, is yielded as is (`{"$ref": "#/$defs/Node"}`).
+    `JsonSchemaStep` raises on it, unless the field sets its `dtype` or a custom step placed before handles it.
 
     A field is nullable when its own schema allows `null`: a `null` branch in `anyOf`/`oneOf`/`allOf`, `"null"` in a
-    `type` list, or `null` in `enum`/`const`. A `null` inside `items` makes only the elements nullable, and the
-    `required` keyword does not affect nullability.
+    `type` list, or `null` in `enum`/`const`. A `null` inside `items` does not count, and `required` is ignored.
 
     Arguments:
         spec: A JSON Schema with a `"properties"` mapping and `"type": "object"` (or no `type`), or a root `"$ref"` to
-            such a schema in `"$defs"`, optionally wrapped in a single-item `"allOf"`.
+            such a schema in `"$defs"`. The `"properties"` of `"allOf"` items are included.
 
     Yields:
         A tuple of `(field_name, field_type, constraints, metadata)` for each property.
-            - `field_type`: The property subschema with `$ref`s inlined.
+            - `field_type`: The property subschema with non-recursive `$ref`s inlined.
             - `constraints`: Always an empty tuple.
             - `metadata`: The `anyschema`/`x-anyschema` namespaces of the property, plus its `description` and
                 `nullable`.
@@ -80,19 +82,21 @@ def jsonschema_adapter(spec: JsonSchema) -> FieldSpecIterable:
     msg = "Expected a JSON Schema object with a `'properties'` mapping and `'type': 'object'` (or no `'type'`)."
     if not is_jsonschema(spec):
         raise ValueError(msg)
-    inlined_spec = inline_refs(spec, spec)
-    all_of = inlined_spec.get("allOf")
-    if "properties" not in inlined_spec and isinstance(all_of, list) and len(all_of) == 1:
-        # Pydantic < 2.9 wraps the root `$ref` of a self-referencing model in a single-item `allOf`.
-        inlined_spec = all_of[0] if isinstance(all_of[0], Mapping) else {}
-    if not isinstance(properties := inlined_spec.get("properties"), Mapping):  # a root `$ref` to a non-object
-        raise ValueError(msg)  # noqa: TRY004
-    for field_name, field_schema in properties.items():
+    inliner = RefInliner(spec)
+    object_schema = inliner.follow_refs(spec)
+    if not is_subschema_mapping(properties := object_schema.get("properties")):  # a root `$ref` to a non-object
+        raise ValueError(msg)
+    for field_name, subschema in properties.items():
+        field_schema = inliner.inline(subschema)
         metadata = extract_field_metadata(field_schema)
-        # Set here, not in `JsonSchemaStep`, so it holds when a `dtype` override skips the step.
-        if allows_null(field_schema) and get_anyschema_value_by_key(metadata, key="nullable") is None:
+        # Not in `JsonSchemaStep`: a `dtype` override skips the steps.
+        if (
+            is_subschema_mapping(field_schema)
+            and allows_null(inliner.follow_refs(field_schema))
+            and get_anyschema_value_by_key(metadata, key="nullable") is None
+        ):
             set_anyschema_meta(metadata, key="nullable", value=True)
-        yield field_name, field_schema, (), metadata
+        yield field_name, cast("JsonSchema", field_schema), (), metadata
 
 
 def into_ordered_dict_adapter(spec: IntoOrderedDict) -> FieldSpecIterable:

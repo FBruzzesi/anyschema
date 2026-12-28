@@ -1,23 +1,41 @@
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal  # noqa: TC003 (pydantic resolves annotations at runtime)
 from enum import Enum, IntEnum, IntFlag
 from importlib.metadata import version
-from typing import Any, Literal, Mapping
+from typing import TYPE_CHECKING, Annotated, Any, Literal, Mapping, NamedTuple, Optional, Union
 
 import narwhals as nw
 import pytest
 from narwhals.utils import parse_version
-from pydantic import BaseModel, Field, PositiveInt
+from pydantic import (
+    AwareDatetime,
+    Base64Bytes,
+    BaseModel,
+    ByteSize,
+    Field,
+    Json,
+    PositiveInt,
+    RootModel,
+    SecretBytes,
+    create_model,
+)
 
 from anyschema import AnySchema
 from anyschema.exceptions import UnsupportedDTypeError
+from anyschema.parsers import ParserPipeline, ParserStep
 from tests.conftest import (
     PydanticEventWithTimeMetadata,
     PydanticEventWithXAnyschema,
     PydanticStudent,
     json_object_schema,
 )
+
+if TYPE_CHECKING:
+    from narwhals.dtypes import DType
+
+    from anyschema.typing import FieldConstraints, FieldMetadata, FieldType
 
 
 @pytest.mark.parametrize(
@@ -255,21 +273,85 @@ class _Permission(IntFlag):
     WRITE = 2
 
 
-class _IntFlagModel(BaseModel):
-    permission: _Permission
+class _HolidayEnum(Enum):
+    NEW_YEAR = date(2020, 1, 1)
 
 
-class _IntFloatLiteral(BaseModel):
-    x: Literal[1, 2.5]  # type: ignore[valid-type]  # pyright: ignore[reportInvalidTypeForm]
+class _IntList(RootModel[list[int]]): ...
 
 
-def test_documented_differences_from_model() -> None:
-    # Keep in sync with "Differences from the original Pydantic model" in docs/user-guide/getting-started.md.
-    assert AnySchema(spec=_IntFlagModel)._nw_schema == nw.Schema({"permission": nw.Int64()})
-    assert AnySchema(spec=_IntFlagModel.model_json_schema())._nw_schema == nw.Schema({"permission": nw.UInt8()})
-    with pytest.raises(UnsupportedDTypeError, match="single type"):
-        AnySchema(spec=_IntFloatLiteral)
-    assert AnySchema(spec=_IntFloatLiteral.model_json_schema())._nw_schema == nw.Schema({"x": nw.Float64()})
+class _Point(NamedTuple):
+    x: int
+    y: int
+
+
+class _MixedPoint(NamedTuple):
+    x: int
+    label: str
+
+
+_BoundedInt = Annotated[int, Field(ge=0, lt=100)]
+_REQUIRES_PYDANTIC_2_9 = pytest.mark.skipif(
+    parse_version(version("pydantic")) < (2, 9), reason="Older versions emit another JSON Schema, or none"
+)
+
+
+# The two tests below keep "Differences from the original Pydantic model" in docs/user-guide/getting-started.md in sync.
+@pytest.mark.parametrize(
+    ("tp", "from_model", "from_json"),
+    [
+        (Optional[_BoundedInt], nw.Int64(), nw.UInt8()),
+        (list[_BoundedInt], nw.List(nw.Int64()), nw.List(nw.UInt8())),
+        (_Permission, nw.Int64(), nw.UInt8()),
+        (SecretBytes, nw.Binary(), nw.String()),
+        (Base64Bytes, nw.Binary(), nw.String()),
+        pytest.param(Literal[b"x"], nw.Binary(), nw.Enum(["x"]), marks=_REQUIRES_PYDANTIC_2_9),
+        (Json[list[int]], nw.List(nw.Int64()), nw.String()),
+        pytest.param(_HolidayEnum, nw.Date(), nw.Enum(["2020-01-01"]), marks=_REQUIRES_PYDANTIC_2_9),
+        (Literal[_RoundTripColor.RED], nw.Enum(["red", "blue"]), nw.Enum(["red"])),
+        (_IntList, nw.Struct([nw.Field("root", nw.List(nw.Int64()))]), nw.List(nw.Int64())),
+        (_Point, nw.List(nw.Object()), nw.Array(nw.Int64(), shape=2)),
+    ],
+)
+def test_documented_dtype_differences_from_model(tp: Any, from_model: DType, from_json: DType) -> None:
+    model = create_model("Model", x=(tp, ...))
+    assert AnySchema(spec=model).field("x").dtype == from_model
+    assert AnySchema(spec=model.model_json_schema()).field("x").dtype == from_json
+
+
+@pytest.mark.parametrize(
+    ("tp", "from_model", "from_json"),
+    [
+        pytest.param(ByteSize, nw.Int64(), None, marks=_REQUIRES_PYDANTIC_2_9),
+        (_MixedPoint, nw.List(nw.Object()), None),
+        (Union[float, str], None, nw.Decimal()),
+        (Literal[1, 2.5], None, nw.Float64()),  # pyright: ignore[reportInvalidTypeForm]  # pyrefly: ignore[invalid-literal]
+        (Any, None, nw.Object()),
+        (set[int], None, nw.List(nw.Int64())),
+        (AwareDatetime, None, nw.Datetime()),
+    ],
+)
+def test_documented_one_sided_errors(tp: Any, from_model: DType | None, from_json: DType | None) -> None:
+    model = create_model("Model", x=(tp, ...))
+    for spec, expected in ((model, from_model), (model.model_json_schema(), from_json)):
+        if expected is None:
+            with pytest.raises((UnsupportedDTypeError, NotImplementedError)):
+                AnySchema(spec=spec)
+        else:
+            assert AnySchema(spec=spec).field("x").dtype == expected
+
+
+def test_documented_name_and_metadata_differences_from_model() -> None:
+    class Model(BaseModel):
+        x: int = Field(alias="X", json_schema_extra={"fmt": "abc"})
+
+    assert AnySchema(spec=Model).field("x").metadata == {"fmt": "abc"}
+    assert AnySchema(spec=Model.model_json_schema()).field("X").metadata == {}
+    assert AnySchema(spec=Model.model_json_schema(by_alias=False)).names() == ("x",)
+
+
+def test_boolean_subschema_is_object() -> None:
+    assert AnySchema(spec=json_object_schema({"x": True})).field("x").dtype == nw.Object()
 
 
 class _RecursiveNode(BaseModel):
@@ -290,3 +372,19 @@ class _RecursiveNode(BaseModel):
 def test_recursive_json_schema_is_rejected(spec: dict[str, object]) -> None:
     with pytest.raises(UnsupportedDTypeError, match="Recursive JSON Schema reference"):
         AnySchema(spec=spec)
+
+
+def test_custom_step_handles_recursive_reference() -> None:
+    class NodeStep(ParserStep):
+        def parse(
+            self,
+            input_type: FieldType,
+            constraints: FieldConstraints,  # noqa: ARG002
+            metadata: FieldMetadata,  # noqa: ARG002
+        ) -> DType | None:
+            is_node = isinstance(input_type, dict) and input_type.get("$ref") == "#/$defs/_RecursiveNode"
+            return nw.String() if is_node else None
+
+    schema = AnySchema(spec=_RecursiveNode.model_json_schema(), pipeline=ParserPipeline.from_auto(NodeStep()))
+    assert schema.field("child").dtype == nw.String()
+    assert schema.field("child").nullable

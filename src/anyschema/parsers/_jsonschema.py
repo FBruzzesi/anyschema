@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Mapping, Sequence
 from datetime import date, datetime, time, timedelta
 from decimal import Decimal
 from math import ceil, floor
@@ -8,13 +7,15 @@ from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
 import narwhals as nw
 
-from anyschema._jsonschema import extract_field_metadata, union_branches
+from anyschema._jsonschema import extract_field_metadata, is_null_only, is_subschema_mapping, union_branches
 from anyschema._utils import INT64_MIN, UINT64_MAX, int_dtype_from_bounds
 from anyschema.exceptions import UnsupportedDTypeError
 from anyschema.parsers._base import ParserStep, parse_struct
 from anyschema.parsers._builtin import parse_enum_values
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping, Sequence
+
     from narwhals.dtypes import DType
 
     from anyschema.typing import FieldConstraints, FieldMetadata, FieldType, JsonSchema
@@ -35,7 +36,7 @@ _ANNOTATION_KEYWORDS: Final = frozenset(
     {"title", "description", "default", "examples", "deprecated", "readOnly", "writeOnly", "$comment"}
     | {"anyschema", "x-anyschema"}
 )
-"""Keywords that do not constrain a value: a schema made only of these accepts anything."""
+"""Keywords that do not constrain the value."""
 
 
 class JsonSchemaStep(ParserStep):
@@ -43,26 +44,26 @@ class JsonSchemaStep(ParserStep):
     [`jsonschema_adapter`][anyschema.adapters.jsonschema_adapter].
 
     - `object` becomes a `Struct` of its `properties`.
-    - `array` becomes a `List` of its `items`, or an `Array` when all `prefixItems` have the same dtype (as emitted
-        for `tuple[int, int]`).
-    - `integer` bounds (`minimum`, `maximum`, `exclusiveMinimum`, `exclusiveMaximum`) pick the smallest integer dtype
-        that fits, e.g. `{"type": "integer", "exclusiveMinimum": 0}` becomes `UInt64`.
-    - `enum`/`const` values follow the rule for `Enum` and `Literal`: strings give an `Enum`, ints the smallest int
-        dtype that fits them, other values the dtype of their Python type, and mixed types raise. A mix of ints and
-        floats gives `Float64`, as JSON does not tell `1` from `1.0`.
-    - `null` branches in `anyOf`/`oneOf`, `"null"` in a `type` list and `null` in `enum` are skipped.
-        [`jsonschema_adapter`][anyschema.adapters.jsonschema_adapter] makes the field nullable instead.
-    - Keywords next to `anyOf`/`oneOf`/`allOf` apply to every branch. Branches with the same dtype give that dtype,
-        and `anyOf: [number, string]` gives `Decimal`, as Pydantic emits it for `Decimal` fields. Other unions raise.
-    - A schema without `type` or constraints (such as `{}` for `typing.Any`) and `{"type": "null"}` become `Object`.
-    - Other scalars are parsed as the equivalent Python type (e.g. `"format": "date-time"` as `datetime`), so
-        metadata such as `time_zone` and `time_unit` applies as for any other spec.
-    - A `$ref` raises: `jsonschema_adapter` inlines every reference except recursive ones.
+    - `array` becomes a `List` of its `items`, or an `Array` when all `prefixItems` (or a draft-07 `items` list) have
+        the same dtype, as Pydantic emits for `tuple[int, int]`. A tuple with a schema for additional items raises.
+    - `integer` becomes the smallest integer dtype that fits its bounds, or `Int64` without bounds.
+    - `enum`/`const` strings become an `Enum`, ints the smallest integer dtype that fits them, a mix of ints and floats
+        `Float64`, and other values the dtype of their Python type. Other mixes raise.
+    - `anyOf`/`oneOf` and a `type` list become the dtype shared by their branches. Keywords next to them apply to every
+        branch. `anyOf: [number, string]` becomes `Decimal`, as Pydantic emits for `Decimal`. Other unions raise.
+    - `allOf` items are merged with the keywords next to them, so an object gets the `properties` of all of them.
+    - `null` is skipped in unions and `enum`: [`jsonschema_adapter`][anyschema.adapters.jsonschema_adapter] sets the
+        field nullability.
+    - `{"type": "null"}` and schemas that accept any value, such as `{}`, become `Object`.
+    - Other scalars are parsed as the equivalent Python type (`"format": "date-time"` as `datetime`), so `time_zone` and
+        `time_unit` metadata apply.
+    - A `$ref` raises: `jsonschema_adapter` keeps only the recursive ones. A custom step placed before this one can
+        handle them.
 
-    Other mappings, such as a multi-item `allOf`, are left to the next step.
+    Other mappings, such as `{"not": ...}`, are left to the next step.
 
-    Nested subschemas go through the pipeline, so a custom step placed before this one can intercept any of them,
-    e.g. to map `{"type": "string", "format": "uuid"}` to a dedicated dtype.
+    Nested subschemas go through the pipeline, so a custom step placed before this one can override any of them, such as
+    `{"type": "string", "format": "uuid"}`.
     """
 
     def parse(  # noqa: C901
@@ -72,20 +73,19 @@ class JsonSchemaStep(ParserStep):
 
         Arguments:
             input_type: The type to parse. Only mappings are handled.
-            constraints: Constraints associated with the type, passed on to scalar types.
-            metadata: Custom metadata dictionary, passed on to scalar types.
+            constraints: Constraints associated with the type.
+            metadata: Custom metadata dictionary.
 
         Returns:
             A Narwhals DType if `input_type` is a JSON Schema this step understands, None otherwise.
 
         Raises:
-            UnsupportedDTypeError: For a `$ref`, a union of different dtypes, mixed `enum` values, or an unknown
-                `type`.
+            UnsupportedDTypeError: For a `$ref`, an unknown `type`, or a union, tuple or `enum` of mixed types.
         """
-        if not isinstance(input_type, Mapping):  # First: every type of every spec reaches this step.
+        if not is_subschema_mapping(input_type):
             return None
 
-        schema: JsonSchema = input_type
+        schema = input_type
         if "$ref" in schema:
             msg = (
                 f"Recursive JSON Schema reference is not supported: {schema['$ref']!r}. "
@@ -93,7 +93,7 @@ class JsonSchemaStep(ParserStep):
             )
             raise UnsupportedDTypeError(msg)
         if (branches := union_branches(schema)) is not None:
-            return self._parse_union(branches, constraints, metadata)
+            return self._parse_union(schema, branches, constraints, metadata)
         if "const" in schema:
             return self._parse_enum([schema["const"]], schema, constraints, metadata)
         if "enum" in schema:
@@ -107,7 +107,10 @@ class JsonSchemaStep(ParserStep):
         if json_type == "object":
             return parse_struct(
                 self.pipeline,
-                ((name, sub, (), extract_field_metadata(sub)) for name, sub in schema.get("properties", {}).items()),
+                (
+                    (name, subschema, (), extract_field_metadata(subschema))
+                    for name, subschema in schema.get("properties", {}).items()
+                ),
             )
         if json_type == "array":
             return self._parse_array(schema, constraints, metadata)
@@ -122,13 +125,17 @@ class JsonSchemaStep(ParserStep):
         raise UnsupportedDTypeError(msg)
 
     def _parse_union(
-        self, branches: Sequence[JsonSchema], constraints: FieldConstraints, metadata: FieldMetadata
+        self,
+        schema: JsonSchema,
+        branches: Sequence[JsonSchema],
+        constraints: FieldConstraints,
+        metadata: FieldMetadata,
     ) -> DType:
-        non_null_branches = [branch for branch in branches if branch.get("type") != "null"]
+        if _is_decimal_union(schema):
+            return self.pipeline.parse(Decimal, constraints, metadata)
+        non_null_branches = [branch for branch in branches if not is_null_only(branch)]
         if not non_null_branches:
             return nw.Object()
-        if _is_decimal_union(non_null_branches):
-            return self.pipeline.parse(Decimal, constraints, metadata)
         dtypes = [self.pipeline.parse(branch, constraints, metadata) for branch in non_null_branches]
         if any(dtype != dtypes[0] for dtype in dtypes):
             msg = "Union with mixed types is not supported."
@@ -139,49 +146,55 @@ class JsonSchemaStep(ParserStep):
         self, values: Sequence[Any], schema: JsonSchema, constraints: FieldConstraints, metadata: FieldMetadata
     ) -> DType:
         non_null_values = [value for value in values if value is not None]
-        # JSON does not tell `1` from `1.0`. `type`, not `isinstance`: `bool` is an `int` and `[1, true]` must raise.
+        # JSON does not tell `1` from `1.0`. Compare `type`s, since `bool` is an `int` and `[1, true]` must raise.
         if {type(value) for value in non_null_values} == {int, float}:
             non_null_values = [float(value) for value in non_null_values]
         return parse_enum_values(self.pipeline, non_null_values, schema, constraints, metadata)
 
     def _parse_array(self, schema: JsonSchema, constraints: FieldConstraints, metadata: FieldMetadata) -> DType:
-        if prefix_items := schema.get("prefixItems"):
+        prefix_items, items = schema.get("prefixItems"), schema.get("items")
+        if isinstance(items, list):  # A tuple before draft 2020-12
+            prefix_items, items = items, schema.get("additionalItems")
+        if prefix_items:
+            if is_subschema_mapping(items) and items:  # `{}` is the same as no `items`
+                msg = f"Tuple with additional items is not supported: {schema!r}"
+                raise UnsupportedDTypeError(msg)
             item_dtypes = [self.pipeline.parse(item, constraints, metadata) for item in prefix_items]
             if any(dtype != item_dtypes[0] for dtype in item_dtypes):
                 msg = f"Tuple with mixed types is not supported: {schema!r}"
                 raise UnsupportedDTypeError(msg)
             return nw.Array(item_dtypes[0], shape=len(item_dtypes))
-        if isinstance(items := schema.get("items"), Mapping):
+        if is_subschema_mapping(items):
             return nw.List(self.pipeline.parse(items, constraints, metadata))
         return nw.List(nw.Object())
 
 
-def _is_decimal_union(branches: Sequence[JsonSchema]) -> bool:
-    # shortcut: `float | str` emits the same `anyOf: [number, string]` and is read as Decimal too. Pydantic drops
-    # `max_digits`/`decimal_places` from the schema, so the precision is the `Decimal` default either way.
-    branch_types = [branch.get("type") for branch in branches]
-    return (
-        len(branch_types) == 2  # noqa: PLR2004
-        and "number" in branch_types
-        and "string" in branch_types
-        and not any("format" in branch for branch in branches)
+def _is_decimal_union(schema: JsonSchema) -> bool:
+    """Whether `schema` is `anyOf: [number, string]`, with or without `null`, as Pydantic emits for `Decimal`."""
+    # shortcut: Pydantic emits `float | str` the same way, so it becomes Decimal too. Set `dtype` explicitly then.
+    if not isinstance(any_of := schema.get("anyOf"), list):
+        return False
+    branches = [branch for branch in any_of if is_subschema_mapping(branch) and not is_null_only(branch)]
+    return [branch.get("type") for branch in branches] in (["number", "string"], ["string", "number"]) and not any(
+        {"format", "enum", "const"} & branch.keys() for branch in branches
     )
 
 
 def _integer_bounds(schema: JsonSchema) -> tuple[int, int] | None:
-    """Return the inclusive `(lower, upper)` bounds of an integer schema, or None if it has none."""
+    """Return the inclusive `(lower, upper)` bounds, or None if the schema sets none."""
     lower, upper = INT64_MIN, UINT64_MAX
-    if _is_number(value := schema.get("minimum")):
+    if _is_numeric_bound(value := schema.get("minimum")):
         lower = max(lower, ceil(value))
-    if _is_number(value := schema.get("exclusiveMinimum")):  # The draft 4 boolean form is not a number.
+    if _is_numeric_bound(value := schema.get("exclusiveMinimum")):
         lower = max(lower, floor(value) + 1)
-    if _is_number(value := schema.get("maximum")):
+    if _is_numeric_bound(value := schema.get("maximum")):
         upper = min(upper, floor(value))
-    if _is_number(value := schema.get("exclusiveMaximum")):
+    if _is_numeric_bound(value := schema.get("exclusiveMaximum")):
         upper = min(upper, ceil(value) - 1)
     return None if (lower, upper) == (INT64_MIN, UINT64_MAX) else (lower, upper)
 
 
-# `TypeGuard`, not `TypeIs`: a `bool` is an `int` but returns False, so `TypeIs` would wrongly narrow on False.
-def _is_number(value: object) -> TypeGuard[int | float]:
+# `TypeGuard`, not `TypeIs`: a `bool` is an `int` but returns False.
+def _is_numeric_bound(value: object) -> TypeGuard[int | float]:
+    """Whether `value` is a number, unlike the boolean `exclusiveMinimum`/`exclusiveMaximum` of draft 4."""
     return isinstance(value, (int, float)) and not isinstance(value, bool)

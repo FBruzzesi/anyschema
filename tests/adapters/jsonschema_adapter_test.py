@@ -70,6 +70,32 @@ def test_jsonschema_adapter_referenced_description_is_not_field_description() ->
     assert tuple(jsonschema_adapter(spec)) == (("address", _ADDRESS, (), {}),)
 
 
+@pytest.mark.parametrize("namespace", ["anyschema", "x-anyschema"])
+def test_jsonschema_adapter_referenced_metadata_is_not_field_metadata(namespace: str) -> None:
+    spec = json_object_schema(
+        {"address": {"$ref": "#/$defs/Address"}}, **{"$defs": {"Address": {**_ADDRESS, namespace: {"nullable": True}}}}
+    )
+    assert tuple(jsonschema_adapter(spec)) == (("address", _ADDRESS, (), {}),)
+
+
+@pytest.mark.parametrize(
+    "root",
+    [
+        json_object_schema({"name": {"type": "string"}}, allOf=[{"$ref": "#/$defs/Base"}]),
+        {"allOf": [{"$ref": "#/$defs/Base"}, json_object_schema({"name": {"type": "string"}})]},
+        {"$ref": "#/$defs/Child"},
+    ],
+)
+def test_jsonschema_adapter_merges_root_all_of(root: dict[str, object]) -> None:
+    base = json_object_schema({"id": {"type": "integer"}})
+    child = json_object_schema({"name": {"type": "string"}}, allOf=[{"$ref": "#/$defs/Base"}])
+    spec = {**root, "$defs": {"Base": base, "Child": child}}
+    assert tuple(jsonschema_adapter(spec)) == (
+        ("id", {"type": "integer"}, (), {}),
+        ("name", {"type": "string"}, (), {}),
+    )
+
+
 def test_jsonschema_adapter_resolves_escaped_json_pointer() -> None:
     spec = json_object_schema({"x": {"$ref": "#/$defs/a~1b~0c"}}, **{"$defs": {"a/b~c": {"type": "integer"}}})
     assert next(jsonschema_adapter(spec))[1] == {"type": "integer"}
@@ -138,6 +164,7 @@ def test_jsonschema_adapter_same_ref_twice_is_not_a_cycle() -> None:
         ({"type": ["string", "null"], "anyOf": [{"format": "email"}]}, {"anyschema": {"nullable": True}}),
         ({"enum": ["a", None]}, {"anyschema": {"nullable": True}}),
         ({"const": None}, {"anyschema": {"nullable": True}}),
+        ({"anyOf": [{"type": "string"}, {"enum": [None]}]}, {"anyschema": {"nullable": True}}),
         ({"enum": ["a", "b"]}, {}),
         ({"type": "array", "items": {"anyOf": [{"type": "integer"}, {"type": "null"}]}}, {}),  # only elements
         # An explicit `nullable` wins.
@@ -192,11 +219,58 @@ def test_jsonschema_adapter_bad_reference_raises(ref: str, match: str) -> None:
         next(jsonschema_adapter(spec))
 
 
-def test_jsonschema_adapter_keeps_recursive_reference() -> None:
-    # Kept for `JsonSchemaStep` to reject, so that a `dtype` override on the field still works.
-    node = json_object_schema({"child": {"$ref": "#/$defs/Node"}})
-    spec = json_object_schema({"node": {"$ref": "#/$defs/Node"}}, **{"$defs": {"Node": node}})
-    assert next(jsonschema_adapter(spec))[1] == node
+_NODE_REF = {"$ref": "#/$defs/Node"}
+
+
+@pytest.mark.parametrize(
+    ("prop", "expected"),
+    [
+        (_NODE_REF, _NODE_REF),
+        ({"type": "array", "items": _NODE_REF}, {"type": "array", "items": _NODE_REF}),
+        ({"$ref": "#/$defs/Leaf"}, {"$ref": "#/$defs/Leaf"}),  # recursive through `Node`
+        ({"$ref": "#/$defs/Alias"}, _NODE_REF),  # not recursive itself
+        ({"$ref": "#/$defs/Tree"}, json_object_schema({"root": _NODE_REF, "address": _ADDRESS, "any": {}})),
+        ({"$ref": "#/$defs/Address"}, _ADDRESS),
+    ],
+)
+def test_jsonschema_adapter_keeps_recursive_reference(prop: dict[str, object], expected: dict[str, object]) -> None:
+    definitions = {
+        "Node": json_object_schema({"leaf": {"$ref": "#/$defs/Leaf"}}),
+        "Leaf": json_object_schema({"parent": _NODE_REF}),
+        "Alias": _NODE_REF,
+        "Tree": json_object_schema({"root": _NODE_REF, "address": {"$ref": "#/$defs/Address"}, "any": True}),
+        "Address": _ADDRESS,
+    }
+    spec = json_object_schema({"x": prop}, **{"$defs": definitions})
+    assert next(jsonschema_adapter(spec))[1] == expected
+
+
+def test_jsonschema_adapter_recursive_reference_keeps_field_metadata() -> None:
+    maybe_node = {"anyOf": [json_object_schema({"child": {"$ref": "#/$defs/MaybeNode"}}), {"type": "null"}]}
+    prop = {"$ref": "#/$defs/MaybeNode", "description": "a node"}
+    spec = json_object_schema({"x": prop}, **{"$defs": {"MaybeNode": maybe_node}})
+    assert tuple(jsonschema_adapter(spec)) == (
+        ("x", prop, (), {"anyschema": {"description": "a node", "nullable": True}}),
+    )
+
+
+def test_jsonschema_adapter_densely_recursive_definitions() -> None:
+    # Expanding every path through 50 definitions that all reference each other would never finish.
+    refs: dict[str, object] = {f"f{i}": {"$ref": f"#/$defs/N{i}"} for i in range(50)}
+    spec = json_object_schema(refs, **{"$defs": {f"N{i}": json_object_schema(refs) for i in range(50)}})
+    assert {name: field_type for name, field_type, _, _ in jsonschema_adapter(spec)} == refs
+
+
+@pytest.mark.parametrize(
+    "spec",
+    [
+        {"$ref": "#/$defs/A", "$defs": {"A": {"$ref": "#/$defs/B"}, "B": {"$ref": "#/$defs/A"}}},
+        {"allOf": [{"$ref": "#"}]},
+    ],
+)
+def test_jsonschema_adapter_root_that_only_references_itself_raises(spec: dict[str, object]) -> None:
+    with pytest.raises(ValueError, match="Expected a JSON Schema object"):
+        next(jsonschema_adapter(spec))
 
 
 @pytest.mark.parametrize(
@@ -207,6 +281,7 @@ def test_jsonschema_adapter_keeps_recursive_reference() -> None:
         ({"properties": {"x": {"type": "string"}}}, True),  # `type` is optional
         ({"$ref": "#/$defs/A", "$defs": {}}, True),  # root `$ref`
         ({"allOf": [{"$ref": "#/$defs/A"}], "$defs": {}}, True),  # root `$ref` before Pydantic 2.9
+        ({"allOf": [{"properties": {"x": {}}}]}, True),
         ({"$ref": "#/definitions/A", "definitions": {}}, True),  # draft-07 root `$ref`
         ({"name": int, "age": int}, False),  # plain field mapping (IntoOrderedDict)
         ({"$ref": "SomeType"}, False),  # plain field mapping with a forward reference

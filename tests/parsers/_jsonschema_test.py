@@ -15,6 +15,12 @@ if TYPE_CHECKING:
     from anyschema.typing import FieldConstraints, FieldMetadata, FieldType
 
 
+_A = json_object_schema({"a": {"type": "integer"}})
+_B = json_object_schema({"b": {"type": "string"}})
+_DATE_TIME = {"type": "string", "format": "date-time"}
+_UTC = nw.Datetime("us", "UTC")
+
+
 @pytest.fixture
 def pipeline() -> ParserPipeline:
     # Deliberately without `AnnotatedTypesStep`: integer bounds must not depend on `annotated_types`.
@@ -49,6 +55,13 @@ def pipeline() -> ParserPipeline:
         ),
         ({"properties": {"a": {"type": "boolean"}}}, nw.Struct([nw.Field("a", nw.Boolean())])),  # implicit object
         ({"allOf": [{"type": "integer"}]}, nw.Int64()),
+        ({"allOf": [{"type": "integer"}, {"minimum": 0}], "maximum": 255}, nw.UInt8()),
+        ({"title": "X", "default": None}, nw.Object()),  # `x: Any = None`
+        ({"anyschema": {"nullable": True}}, nw.Object()),
+        ({"type": "array", "items": [{"type": "integer"}] * 2}, nw.Array(nw.Int64(), shape=2)),  # draft-07 tuple
+        ({"type": "array", "prefixItems": [{"type": "integer"}], "items": {}}, nw.Array(nw.Int64(), shape=1)),
+        ({"anyOf": [{"type": "string"}, {"enum": [None]}]}, nw.String()),
+        ({"oneOf": [{"enum": ["a"]}, {"const": None}]}, nw.Enum(["a"])),
         ({"anyOf": [{"type": "number"}, {"type": "string"}]}, nw.Decimal()),  # Pydantic `Decimal`
         ({"type": "string", "anyOf": [{"format": "email"}, {"format": "uri"}]}, nw.String()),  # same dtype
         ({"type": "array", "items": True}, nw.List(nw.Object())),
@@ -134,6 +147,44 @@ def test_jsonschema_step_datetime_metadata(pipeline: ParserPipeline) -> None:
     assert pipeline.parse({"type": "string", "format": "date-time"}, (), metadata) == nw.Datetime("ms", "UTC")
 
 
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        ({"anyOf": [_DATE_TIME, {"type": "null"}]}, _UTC),
+        ({"type": "array", "items": _DATE_TIME}, nw.List(_UTC)),
+        ({"type": "array", "prefixItems": [_DATE_TIME] * 2}, nw.Array(_UTC, shape=2)),
+        ({"allOf": [_DATE_TIME]}, _UTC),
+    ],
+)
+def test_jsonschema_step_forwards_metadata(pipeline: ParserPipeline, schema: dict[str, Any], expected: DType) -> None:
+    metadata: FieldMetadata = {"anyschema": {"time_zone": "UTC"}}
+    assert pipeline.parse(schema, (), metadata) == expected
+
+
+def test_jsonschema_step_forwards_metadata_to_decimal(pipeline: ParserPipeline) -> None:
+    schema = {"anyOf": [{"type": "number"}, {"type": "string"}, {"type": "null"}]}
+    metadata: FieldMetadata = {"anyschema": {"precision": 10, "scale": 2}}
+    assert pipeline.parse(schema, (), metadata) == nw.Decimal(10, 2)
+
+
+def _struct(**fields: DType) -> nw.Struct:
+    return nw.Struct([nw.Field(name, dtype) for name, dtype in fields.items()])
+
+
+@pytest.mark.parametrize(
+    ("schema", "expected"),
+    [
+        ({"allOf": [_A], **_B}, _struct(a=nw.Int64(), b=nw.String())),
+        ({"type": "object", "allOf": [_A, _B]}, _struct(a=nw.Int64(), b=nw.String())),
+        ({"allOf": [{"allOf": [_A]}, _B]}, _struct(a=nw.Int64(), b=nw.String())),
+        ({"allOf": [_A], "properties": {"a": {"type": "string"}}}, _struct(a=nw.String())),  # own property wins
+        ({**_A, "anyOf": [_B, {"type": "null"}]}, _struct(a=nw.Int64(), b=nw.String())),
+    ],
+)
+def test_jsonschema_step_merges_properties(pipeline: ParserPipeline, schema: dict[str, Any], expected: DType) -> None:
+    assert pipeline.parse(schema, (), {}) == expected
+
+
 def test_jsonschema_step_nested_field_metadata(pipeline: ParserPipeline) -> None:
     schema = json_object_schema({"ts": {"type": "string", "format": "date-time", "anyschema": {"time_zone": "UTC"}}})
     assert pipeline.parse(schema, (), {}) == nw.Struct([nw.Field("ts", nw.Datetime("us", "UTC"))])
@@ -145,6 +196,14 @@ def test_jsonschema_step_nested_field_metadata(pipeline: ParserPipeline) -> None
         ({"anyOf": [{"type": "integer"}, {"type": "string"}]}, "mixed types"),
         ({"anyOf": [{"type": "number"}, {"type": "string", "format": "date-time"}]}, "mixed types"),
         ({"type": ["integer", "string"]}, "mixed types"),
+        ({"type": ["number", "string"]}, "mixed types"),  # only `anyOf` means `Decimal`
+        ({"anyOf": [{"type": "number"}, {"type": "string", "const": "auto"}]}, "mixed types"),
+        ({"anyOf": [{"type": "number"}, {"type": "string", "enum": ["nan", "inf"]}]}, "mixed types"),
+        ({"type": "array", "prefixItems": [{"type": "integer"}], "items": {"type": "integer"}}, "additional items"),
+        (
+            {"type": "array", "items": [{"type": "integer"}], "additionalItems": {"type": "integer"}},
+            "additional items",
+        ),
         ({"type": "array", "prefixItems": [{"type": "integer"}, {"type": "string"}]}, "Tuple with mixed types"),
         ({"type": "foo"}, "Unsupported JSON Schema type: 'foo'"),
         ({"const": None, "type": "null"}, "non-empty and of a single type"),  # `Literal[None]`, as for the model
@@ -166,7 +225,6 @@ def test_jsonschema_step_unsupported_raises(pipeline: ParserPipeline, schema: di
         True,
         {"a": 1},  # plain mapping, not a schema
         {"b": int},
-        {"allOf": [{"type": "integer"}, {"minimum": 0}]},
         {"not": {"type": "string"}},
     ],
 )

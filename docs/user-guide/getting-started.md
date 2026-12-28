@@ -301,31 +301,91 @@ schema = AnySchema(spec=spec)
 print(schema.to_arrow())
 ```
 
-Local `$ref`s (including a root `$ref`), nested objects, arrays, enums and integer bounds are supported, so
+Local `$ref`s (including a root `$ref`), `allOf`, nested objects, arrays, enums and integer bounds are supported, so
 `exclusiveMinimum: 0` turns `age` into an unsigned integer. A field is nullable only when its own schema allows `null`
-(a `null` in `items` makes only the elements nullable), and the `required` keyword is ignored. A recursive `$ref`
-raises `UnsupportedDTypeError`, as a self-referencing model does, unless the field sets its `dtype`. To start from a
-raw JSON document, decode it with `json.loads` first.
+(a `null` in `items` makes only the elements nullable), and the `required` keyword is ignored. `anyschema` metadata
+applies when it is set on the property itself: inside a `$defs` entry it is ignored, as for a nested model. A recursive
+`$ref` raises `UnsupportedDTypeError`, as a self-referencing model does (see
+[Recursive definitions](#recursive-definitions)). To start from a raw JSON document, decode it with `json.loads` first.
 
 !!! note "Differences from the original Pydantic model"
 
-    A JSON Schema carries less information than the model it came from:
+    A JSON Schema carries less information than the model it came from. The examples below assume the default
+    `mode="validation"`: `mode="serialization"` emits `Decimal` as a plain string, which becomes `String`.
 
-    - `Decimal` fields are emitted as `anyOf: [number, string]`, without `max_digits`/`decimal_places`. `anyschema`
-        reads that union as a `Decimal` with default precision, and reads a `float | str` field the same way.
-    - `IntFlag` fields are emitted as their member values (`enum: [1, 2]`), so they get the smallest int dtype that
-        fits them instead of `Int64`. That holds any combination of members, but not the arbitrary ints that `IntFlag`
-        accepts on Python 3.11+.
-    - `Literal[1, 2.5]` is emitted as `enum: [1, 2.5]`, which becomes `Float64`, as JSON does not tell `1` from
-        `1.0`. The model itself raises `UnsupportedDTypeError` for mixed value types.
-    - `AwareDatetime` is emitted as a plain `date-time` string, so it becomes a `Datetime` without time zone instead
-        of raising. Set `time_zone` through `json_schema_extra={"anyschema": {...}}` to keep it.
+    Different dtype:
+
+    | Model field | From the model | From its JSON Schema |
+    |-------------|----------------|----------------------|
+    | `Annotated[int, Field(ge=0, lt=100)]` inside `Optional[...]` or `list[...]` | `Int64` | `UInt8` (bounds apply) |
+    | `Flag`, `IntFlag` | `Int64` | smallest int dtype that fits the members |
+    | `SecretBytes`, `Base64Bytes` | `Binary` | `String` |
+    | `Literal[b"x"]` | `Binary` | `Enum` of strings |
+    | `Json[T]` | dtype of `T` | `String` |
+    | `Enum` with `date` values | `Date` | `Enum` of ISO strings |
+    | `Literal[Color.RED]` | `Enum` of all `Color` values | `Enum` of `"red"` |
+    | nested `RootModel[T]` | `Struct` with a `root` field | dtype of `T` |
+    | `NamedTuple` with one item type | `List(Object)` | `Array` |
+
+    Raises on one side only:
+
+    - `ByteSize` and a `NamedTuple` with mixed item types raise from the JSON Schema.
+    - `float | str` (read as `Decimal`), `Literal[1, 2.5]` (`Float64`, as JSON does not tell `1` from `1.0`), `Any`
+        (`Object`) and `set[T]` (`List`) raise from the model.
+    - `AwareDatetime` raises from the model and becomes a `Datetime` without time zone from the JSON Schema. Set
+        `time_zone` through `json_schema_extra={"anyschema": {...}}` to keep it.
+
+    Different names and metadata:
+
     - `model_json_schema()` names fields by their alias. Pass `by_alias=False` to keep the Python field names.
+    - Custom `json_schema_extra` keys outside `anyschema`/`x-anyschema` are not read into the field metadata.
 
 Each property subschema is converted by the [`JsonSchemaStep`][api-jsonschema-step] parser step, which recurses
 through the pipeline for nested subschemas. To customize how a fragment is converted (e.g. map
 `{"type": "string", "format": "uuid"}` to a different dtype), add a [custom parser step](advanced.md) that handles
 that mapping and returns `None` otherwise.
+
+#### Recursive definitions
+
+A definition that contains itself, directly or through other definitions, has no finite dtype. Its `$ref` is not inlined:
+the parser steps receive it as is, for example `{"$ref": "#/$defs/Node"}`, and `JsonSchemaStep` raises
+`UnsupportedDTypeError`. The rest of the field is still converted, so an array of nodes reaches the steps as
+`{"type": "array", "items": {"$ref": "#/$defs/Node"}}`.
+
+To convert such a schema, set the field `dtype` in its metadata, or handle the `$ref` in a custom step. Check the
+`"$ref"` key rather than the whole mapping, which can hold other keywords such as `title`. This step stores each child
+node as a string:
+
+```python exec="true" source="above" result="python" session="recursive-jsonschema"
+import narwhals as nw
+
+from anyschema import AnySchema
+from anyschema.parsers import ParserPipeline, ParserStep
+
+
+class NodeAsStringStep(ParserStep):
+    def parse(self, input_type, constraints, metadata):
+        if isinstance(input_type, dict) and input_type.get("$ref") == "#/$defs/Node":
+            return nw.String()
+        return None
+
+
+spec = {
+    "$ref": "#/$defs/Node",
+    "$defs": {
+        "Node": {
+            "type": "object",
+            "properties": {
+                "name": {"type": "string"},
+                "children": {"type": "array", "items": {"$ref": "#/$defs/Node"}},
+            },
+        }
+    },
+}
+
+schema = AnySchema(spec=spec, pipeline=ParserPipeline.from_auto(NodeAsStringStep()))
+print(schema.to_arrow())
+```
 
 ## Understanding nullability
 

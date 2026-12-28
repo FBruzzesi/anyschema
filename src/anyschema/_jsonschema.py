@@ -3,72 +3,132 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Final
+from typing import TYPE_CHECKING, Final
+
+from typing_extensions import TypeIs
 
 from anyschema._metadata import get_anyschema_value_by_key, set_anyschema_meta
 
 if TYPE_CHECKING:
+    from collections.abc import Collection, Iterator
+
     from anyschema.typing import FieldMetadata, JsonSchema
 
-__all__ = ("allows_null", "extract_field_metadata", "inline_refs", "union_branches")
+__all__ = (
+    "RefInliner",
+    "allows_null",
+    "extract_field_metadata",
+    "is_null_only",
+    "is_subschema_mapping",
+    "merge_all_of",
+    "union_branches",
+)
 
 _SUBSCHEMA_KEYWORDS: Final = frozenset({"items", "prefixItems", "anyOf", "oneOf", "allOf"})
-"""Keywords besides `properties` that hold subschemas `JsonSchemaStep` reads.
+"""Keywords besides `properties` whose subschemas are inlined.
 
-Other keywords are copied as-is: `default`, `examples`, `const` and `enum` hold instance data, which may contain a
-literal `"$ref"` key, and `additionalProperties` is not converted.
+`default`, `examples`, `const` and `enum` are left out: they hold instance data, where a `"$ref"` key is not a
+reference.
 """
 
-_DEFINITION_DOC_KEYWORDS: Final = frozenset({"title", "description"})
-"""Keywords that describe a referenced definition, not the field pointing to it."""
-
-_UNION_KEYWORDS: Final = ("anyOf", "oneOf", "allOf")
+_DEFINITION_ONLY_KEYWORDS: Final = frozenset({"title", "description", "anyschema", "x-anyschema"})
+"""Keywords that describe the definition, not the field that references it."""
 
 
-def inline_refs(schema: JsonSchema, root: JsonSchema, _expanding: tuple[str, ...] = ()) -> JsonSchema:
-    """Return a copy of `schema` with every local `$ref` replaced by the definition it points to.
+# `TypeIs[JsonSchema]` narrows to `Mapping[str, Any]`, a bare `isinstance` to `Mapping[Unknown, Unknown]`.
+def is_subschema_mapping(value: object) -> TypeIs[JsonSchema]:
+    """Whether `value` is a mapping, as opposed to a boolean subschema or any other value."""
+    return isinstance(value, Mapping)
 
-    Keywords next to a `$ref` override the referenced ones, except `properties`, which are merged. The referenced
-    `title` and `description` are dropped, so a model docstring does not become the description of every field of
-    that model type. A recursive `$ref` is kept as is, for `JsonSchemaStep` to reject unless the field sets a `dtype`.
+
+class RefInliner:
+    """Replaces the local `$ref`s of a JSON Schema document with the definitions they point to.
+
+    Keywords next to a `$ref` override the referenced ones, except `properties`, which are merged. The definition's
+    `title`, `description` and anyschema metadata are dropped.
 
     Arguments:
-        schema: The (sub)schema to resolve.
         root: The document that `$ref` pointers are resolved against.
-        _expanding: The `$ref`s being expanded on the current path, used to detect cycles.
-
-    Raises:
-        ValueError: If a `$ref` is not local (`#...`) or cannot be resolved.
     """
-    if isinstance(ref := schema.get("$ref"), str):
-        if ref in _expanding:
-            return schema
-        definition = _resolve_json_pointer(root, ref)
-        merged = {key: value for key, value in definition.items() if key not in _DEFINITION_DOC_KEYWORDS}
-        merged.update((key, value) for key, value in schema.items() if key != "$ref")
-        if isinstance(definition.get("properties"), Mapping) and isinstance(schema.get("properties"), Mapping):
-            merged["properties"] = {**definition["properties"], **schema["properties"]}
-        # shortcut: a definition is expanded again at each use, so a deep DAG of shared `$ref`s grows exponentially.
-        # The resulting Struct is as large, so cache expansions only if such schemas show up.
-        return inline_refs(merged, root, (*_expanding, ref))
 
-    inlined = dict(schema)
-    if isinstance(properties := schema.get("properties"), Mapping):
-        inlined["properties"] = {name: _inline_subschemas(sub, root, _expanding) for name, sub in properties.items()}
-    for keyword in _SUBSCHEMA_KEYWORDS & schema.keys():
-        inlined[keyword] = _inline_subschemas(schema[keyword], root, _expanding)
-    return inlined
+    def __init__(self, root: JsonSchema) -> None:
+        self._root = root
+        self._direct_refs: dict[str, frozenset[str]] = {}
+        self._inlined_definitions: dict[str, JsonSchema] = {}
+
+    def inline(self, value: object) -> object:
+        """Inline the `$ref`s in a subschema or a list of subschemas, and replace `true` with its equivalent `{}`.
+
+        A `$ref` to a recursive definition is kept, since it has no finite expansion.
+
+        Raises:
+            ValueError: If a `$ref` is not local (`#...`) or cannot be resolved.
+        """
+        if value is True:
+            return {}
+        if isinstance(value, list):
+            return [self.inline(item) for item in value]
+        return self._inline_schema(value) if is_subschema_mapping(value) else value
+
+    def follow_refs(self, schema: JsonSchema, _followed: tuple[str, ...] = ()) -> JsonSchema:
+        """Follow the `$ref` of `schema` itself and of its `allOf` items, even a recursive one, and merge the result.
+
+        `$ref`s in `properties`, `items` and other subschemas are left as they are.
+        """
+        if isinstance(ref := schema.get("$ref"), str) and ref not in _followed:
+            merged = _merge_keywords(self._definition(ref), _without(schema, {"$ref"}))
+            return self.follow_refs(merged, (*_followed, ref))
+        if isinstance(all_of := schema.get("allOf"), list):
+            items = [self.follow_refs(item, _followed) for item in all_of if is_subschema_mapping(item)]
+            return merge_all_of({**schema, "allOf": items})
+        return schema
+
+    def _definition(self, ref: str) -> JsonSchema:
+        return _without(_resolve_json_pointer(self._root, ref), _DEFINITION_ONLY_KEYWORDS)
+
+    def _inline_schema(self, schema: JsonSchema) -> JsonSchema:
+        if isinstance(ref := schema.get("$ref"), str):
+            if self._is_recursive(ref):
+                return schema
+            if ref not in self._inlined_definitions:
+                self._inlined_definitions[ref] = self._inline_schema(self._definition(ref))
+            return _merge_keywords(self._inlined_definitions[ref], self._inline_schema(_without(schema, {"$ref"})))
+        inlined_keywords = {keyword: self.inline(schema[keyword]) for keyword in _SUBSCHEMA_KEYWORDS & schema.keys()}
+        if is_subschema_mapping(properties := schema.get("properties")):
+            inlined_keywords["properties"] = {name: self.inline(subschema) for name, subschema in properties.items()}
+        return {**schema, **inlined_keywords}
+
+    def _is_recursive(self, ref: str) -> bool:
+        """Whether the definition of `ref` contains `ref`, directly or through other definitions."""
+        seen: set[str] = set()
+        to_visit = {ref}
+        while to_visit:
+            current = to_visit.pop()
+            if current not in self._direct_refs:
+                self._direct_refs[current] = frozenset(_iter_refs(self._definition(current)))
+            if ref in self._direct_refs[current]:
+                return True
+            seen.add(current)
+            to_visit |= self._direct_refs[current] - seen
+        return False
 
 
-def _inline_subschemas(value: Any, root: JsonSchema, expanding: tuple[str, ...]) -> Any:
-    """Inline refs in a subschema or a list of subschemas. The boolean subschema `true` becomes its equivalent `{}`."""
-    if value is True:
-        return {}
-    if isinstance(value, Mapping):
-        return inline_refs(value, root, expanding)
+def _iter_refs(value: object) -> Iterator[str]:
+    """Yield the `$ref`s in a subschema or a list of subschemas, without following them."""
     if isinstance(value, list):
-        return [_inline_subschemas(item, root, expanding) for item in value]
-    return value
+        for item in value:
+            yield from _iter_refs(item)
+    elif is_subschema_mapping(value):
+        if isinstance(ref := value.get("$ref"), str):
+            yield ref
+        if is_subschema_mapping(properties := value.get("properties")):
+            yield from _iter_refs(list(properties.values()))
+        for keyword in _SUBSCHEMA_KEYWORDS & value.keys():
+            yield from _iter_refs(value[keyword])
+
+
+def _without(schema: JsonSchema, keywords: Collection[str]) -> JsonSchema:
+    return {key: value for key, value in schema.items() if key not in keywords}
 
 
 def _resolve_json_pointer(root: JsonSchema, ref: str) -> JsonSchema:
@@ -77,32 +137,31 @@ def _resolve_json_pointer(root: JsonSchema, ref: str) -> JsonSchema:
         msg = f"Only local JSON Schema references (starting with '#') are supported, found: {ref!r}."
         raise ValueError(msg)
 
-    target: Any = root
+    target: object = root
     for token in ref[2:].split("/") if ref != "#" else ():
         key = token.replace("~1", "/").replace("~0", "~")  # RFC 6901 escaping
-        if not isinstance(target, Mapping) or key not in target:
+        if not is_subschema_mapping(target) or key not in target:
             msg = f"Could not resolve JSON Schema reference: {ref!r}."
             raise ValueError(msg)
         target = target[key]
 
-    if not isinstance(target, Mapping):
+    if not is_subschema_mapping(target):
         msg = f"JSON Schema reference {ref!r} does not point to a schema object."
-        raise ValueError(msg)  # noqa: TRY004
+        raise ValueError(msg)
     return target
 
 
 def extract_field_metadata(schema: object) -> FieldMetadata:
     """Build field metadata from a property subschema.
 
-    Copies the `anyschema` and `x-anyschema` namespaces, and maps `description` to the anyschema description unless a
-    namespace already sets one. Boolean subschemas carry no metadata.
+    Copies the `anyschema` and `x-anyschema` namespaces, and `description` unless a namespace sets it.
     """
-    if not isinstance(schema, Mapping):
+    if not is_subschema_mapping(schema):
         return {}
     metadata: FieldMetadata = {
         namespace: dict(schema[namespace])
         for namespace in ("anyschema", "x-anyschema")
-        if isinstance(schema.get(namespace), Mapping)
+        if is_subschema_mapping(schema.get(namespace))
     }
     if (description := schema.get("description")) is not None and (
         get_anyschema_value_by_key(metadata, key="description") is None
@@ -111,32 +170,54 @@ def extract_field_metadata(schema: object) -> FieldMetadata:
     return metadata
 
 
-def union_branches(schema: JsonSchema) -> list[JsonSchema] | None:
-    """Return the branches of `anyOf`, `oneOf`, a single-item `allOf` or a `type` list, else None.
+def _merge_keywords(base: JsonSchema, overrides: JsonSchema) -> JsonSchema:
+    """Merge two schemas. `overrides` wins on conflicts, except for `properties`, which are merged by name."""
+    merged = {**base, **overrides}
+    if is_subschema_mapping(base_properties := base.get("properties")) and is_subschema_mapping(
+        override_properties := overrides.get("properties")
+    ):
+        merged["properties"] = {**base_properties, **override_properties}
+    return merged
 
-    Each branch also gets the keywords next to the union, and its own keywords win on conflicts.
+
+def merge_all_of(schema: JsonSchema) -> JsonSchema:
+    """Merge the `allOf` items, in order, then the keywords next to it, into one schema without `allOf`."""
+    # shortcut: the last value of a repeated keyword wins, which is not an intersection (e.g. two `minimum`s). The dtype
+    # can then be wider than needed.
+    merged: JsonSchema = {}
+    for item in schema.get("allOf", ()):
+        merged = _merge_keywords(merged, merge_all_of(item))
+    return _merge_keywords(merged, _without(schema, {"allOf"}))
+
+
+def union_branches(schema: JsonSchema) -> list[JsonSchema] | None:
+    """Return the branches of `anyOf`, `oneOf` or a `type` list, or the merged `allOf` as a single branch, else None.
+
+    Each branch also gets the keywords next to the union. Its own keywords win, except for `properties`, which are
+    merged.
     """
-    for keyword in _UNION_KEYWORDS:
-        branches = schema.get(keyword)
-        if isinstance(branches, list) and (keyword != "allOf" or len(branches) == 1):
-            siblings = {key: value for key, value in schema.items() if key != keyword}
-            return [{**siblings, **branch} for branch in branches]
+    for keyword in ("anyOf", "oneOf"):
+        if isinstance(branches := schema.get(keyword), list):
+            siblings = _without(schema, {keyword})
+            return [_merge_keywords(siblings, branch) for branch in branches]
+    if isinstance(schema.get("allOf"), list):
+        return [merge_all_of(schema)]
     if isinstance(json_type := schema.get("type"), list):
         return [{**schema, "type": type_name} for type_name in json_type]
     return None
 
 
-def allows_null(schema: object) -> bool:
-    """Whether `schema` allows `null` at its top level, looking through `anyOf`/`oneOf`/`allOf` and `type` lists.
+def is_null_only(schema: JsonSchema) -> bool:
+    """Whether `null` is the only value that `schema` allows."""
+    return (
+        schema.get("type") == "null" or ("const" in schema and schema["const"] is None) or schema.get("enum") == [None]
+    )
 
-    Nested subschemas such as `items` do not count: they make the elements nullable, not the field.
-    """
-    if not isinstance(schema, Mapping):
-        return False
-    if schema.get("type") == "null":
+
+def allows_null(schema: JsonSchema) -> bool:
+    """Whether `schema` itself allows `null`. A `null` inside `items` or `properties` does not count."""
+    if is_null_only(schema):
         return True
     if (branches := union_branches(schema)) is not None:
         return any(allows_null(branch) for branch in branches)
-    if "const" in schema:
-        return schema["const"] is None
-    return isinstance(values := schema.get("enum"), list) and None in values
+    return "const" not in schema and isinstance(values := schema.get("enum"), list) and None in values

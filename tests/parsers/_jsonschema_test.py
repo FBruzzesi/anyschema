@@ -178,6 +178,8 @@ def _struct(**fields: DType) -> nw.Struct:
         ({"type": "object", "allOf": [_A, _B]}, _struct(a=nw.Int64(), b=nw.String())),
         ({"allOf": [{"allOf": [_A]}, _B]}, _struct(a=nw.Int64(), b=nw.String())),
         ({"allOf": [_A], "properties": {"a": {"type": "string"}}}, _struct(a=nw.String())),  # own property wins
+        ({"allOf": [{"anyOf": [_A]}, {"anyOf": [_A]}, _B]}, _struct(b=nw.String(), a=nw.Int64())),  # same `anyOf`
+        ({"allOf": [{"anyOf": [_A]}, {"oneOf": [_B]}]}, _struct(a=nw.Int64(), b=nw.String())),
         ({**_A, "anyOf": [_B, {"type": "null"}]}, _struct(a=nw.Int64(), b=nw.String())),
     ],
 )
@@ -205,6 +207,9 @@ def test_jsonschema_step_nested_field_metadata(pipeline: ParserPipeline) -> None
             "additional items",
         ),
         ({"type": "array", "prefixItems": [{"type": "integer"}, {"type": "string"}]}, "Tuple with mixed types"),
+        ({"allOf": [{"anyOf": [_A, _B]}, {"anyOf": [_B]}]}, "more than one `anyOf`"),
+        ({"allOf": [{"oneOf": [_A]}, {"allOf": [{"oneOf": [_B]}]}]}, "more than one `oneOf`"),
+        ({"allOf": [{"anyOf": [_A]}], "anyOf": [_B]}, "more than one `anyOf`"),
         ({"type": "foo"}, "Unsupported JSON Schema type: 'foo'"),
         ({"const": None, "type": "null"}, "non-empty and of a single type"),  # `Literal[None]`, as for the model
         ({"$ref": "#/$defs/Node"}, "Recursive JSON Schema reference"),  # the adapter keeps only recursive ones

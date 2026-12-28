@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+from functools import reduce
 from typing import TYPE_CHECKING, Final
 
 from typing_extensions import TypeIs
@@ -17,6 +18,7 @@ if TYPE_CHECKING:
 __all__ = (
     "RefInliner",
     "allows_null",
+    "conflicting_all_of_keyword",
     "extract_field_metadata",
     "is_null_only",
     "is_subschema_mapping",
@@ -184,10 +186,27 @@ def merge_all_of(schema: JsonSchema) -> JsonSchema:
     """Merge the `allOf` items, in order, then the keywords next to it, into one schema without `allOf`."""
     # shortcut: the last value of a repeated keyword wins, which is not an intersection (e.g. two `minimum`s). The dtype
     # can then be wider than needed.
-    merged: JsonSchema = {}
+    return reduce(_merge_keywords, _all_of_parts(schema))
+
+
+def _all_of_parts(schema: JsonSchema) -> Iterator[JsonSchema]:
+    """Yield the `allOf` items, nested ones included, then the keywords next to them."""
     for item in schema.get("allOf", ()):
-        merged = _merge_keywords(merged, merge_all_of(item))
-    return _merge_keywords(merged, _without(schema, {"allOf"}))
+        yield from _all_of_parts(item)
+    yield _without(schema, {"allOf"})
+
+
+def conflicting_all_of_keyword(schema: JsonSchema) -> str | None:
+    """Return `anyOf` or `oneOf` if several parts of an `allOf` set it to different values, else None.
+
+    `merge_all_of` would keep only the last value.
+    """
+    parts = list(_all_of_parts(schema))
+    for keyword in ("anyOf", "oneOf"):
+        values = [part[keyword] for part in parts if keyword in part]
+        if any(value != values[0] for value in values):
+            return keyword
+    return None
 
 
 def union_branches(schema: JsonSchema) -> list[JsonSchema] | None:

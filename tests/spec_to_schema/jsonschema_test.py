@@ -374,6 +374,12 @@ def test_recursive_json_schema_is_rejected(spec: dict[str, object]) -> None:
         AnySchema(spec=spec)
 
 
+def test_dtype_override_skips_conflicting_all_of() -> None:
+    any_ofs = [{"anyOf": [{"type": "string"}]}, {"anyOf": [{"type": "integer"}]}]
+    spec = json_object_schema({"x": {"allOf": any_ofs, "anyschema": {"dtype": "String"}}})
+    assert AnySchema(spec=spec).field("x").dtype == nw.String()
+
+
 def test_custom_step_handles_recursive_reference() -> None:
     class NodeStep(ParserStep):
         def parse(

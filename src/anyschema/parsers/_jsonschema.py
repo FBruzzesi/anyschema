@@ -7,7 +7,13 @@ from typing import TYPE_CHECKING, Any, Final, TypeGuard
 
 import narwhals as nw
 
-from anyschema._jsonschema import extract_field_metadata, is_null_only, is_subschema_mapping, union_branches
+from anyschema._jsonschema import (
+    conflicting_all_of_keyword,
+    extract_field_metadata,
+    is_null_only,
+    is_subschema_mapping,
+    union_branches,
+)
 from anyschema._utils import INT64_MIN, UINT64_MAX, int_dtype_from_bounds
 from anyschema.exceptions import UnsupportedDTypeError
 from anyschema.parsers._base import ParserStep, parse_struct
@@ -52,6 +58,7 @@ class JsonSchemaStep(ParserStep):
     - `anyOf`/`oneOf` and a `type` list become the dtype shared by their branches. Keywords next to them apply to every
         branch. `anyOf: [number, string]` becomes `Decimal`, as Pydantic emits for `Decimal`. Other unions raise.
     - `allOf` items are merged with the keywords next to them, so an object gets the `properties` of all of them.
+        Several items with their own `anyOf` (or `oneOf`) raise.
     - `null` is skipped in unions and `enum`: [`jsonschema_adapter`][anyschema.adapters.jsonschema_adapter] sets the
         field nullability.
     - `{"type": "null"}` and schemas that accept any value, such as `{}`, become `Object`.
@@ -131,6 +138,12 @@ class JsonSchemaStep(ParserStep):
         constraints: FieldConstraints,
         metadata: FieldMetadata,
     ) -> DType:
+        if (keyword := conflicting_all_of_keyword(schema)) is not None:
+            msg = (
+                f"`allOf` with more than one `{keyword}` is not supported. "
+                "Set the field dtype explicitly with `{'anyschema': {'dtype': ...}}` metadata."
+            )
+            raise UnsupportedDTypeError(msg)
         if _is_decimal_union(schema):
             return self.pipeline.parse(Decimal, constraints, metadata)
         non_null_branches = [branch for branch in branches if not is_null_only(branch)]

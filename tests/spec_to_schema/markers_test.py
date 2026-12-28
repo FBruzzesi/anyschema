@@ -9,16 +9,19 @@ import attrs
 import narwhals as nw
 import pytest
 from annotated_types import Gt, MinLen
+from narwhals.utils import parse_version
+from pydantic import VERSION as PYDANTIC_VERSION
 from pydantic import BaseModel, Field, create_model
 from typing_extensions import TypedDict
 
 from anyschema import AnyField, AnySchema, WithAnySchema
-from anyschema.parsers import make_pipeline
+from anyschema.exceptions import UnsupportedDTypeError
+from anyschema.parsers import ForwardRefStep, ParserPipeline, ParserStep, make_pipeline
 
 if TYPE_CHECKING:
     from narwhals.dtypes import DType
 
-    from anyschema.typing import Spec
+    from anyschema.typing import FieldConstraints, FieldMetadata, FieldType, Spec
 
 SpecKind = Literal["dict", "typed_dict", "dataclass", "attrs", "pydantic"]
 ALL_KINDS: tuple[SpecKind, ...] = ("dict", "typed_dict", "dataclass", "attrs", "pydantic")
@@ -123,6 +126,41 @@ def test_pydantic_marker_alongside_field_constraint() -> None:
     schema = AnySchema(spec=Model)
     assert schema.fields["x"] == AnyField(name="x", dtype=nw.Int32(), unique=True)
     assert schema.fields["y"] == AnyField(name="y", dtype=nw.UInt64(), metadata={"foo": 1})
+
+
+@pytest.mark.parametrize("kind", ALL_KINDS)
+def test_markers_with_equal_dtypes_are_not_swapped(kind: SpecKind) -> None:
+    # Narwhals compares a nested `Datetime` class equal to any instance, and `typing` caches `Annotated` by equality.
+    dtypes = [nw.List(nw.Datetime("ms", "UTC")), nw.List(nw.Datetime("ns"))]
+    generic = Annotated[list[Any], WithAnySchema(dtype=nw.List(nw.Datetime))]
+    assert field_of(make_spec(kind, generic)).dtype == nw.List(nw.Datetime("us"))
+    for dtype in dtypes:
+        field = field_of(make_spec(kind, Annotated[list[Any], WithAnySchema(dtype=dtype)]))
+        assert repr(field.dtype) == repr(dtype)
+
+
+@pytest.mark.skipif(parse_version(PYDANTIC_VERSION) < (2, 12), reason="older Pydantic keeps only the last marker")
+def test_pydantic_field_in_annotated_and_as_default() -> None:
+    class Model(BaseModel):
+        x: Annotated[LibEmail, WithAnySchema(custom={"k": 1}), Field(min_length=1)] = Field("x", max_length=9)
+
+    assert field_of(Model) == AnyField(
+        name="x", dtype=nw.String(), unique=True, description="lib", metadata={"owner": "lib", "k": 1}
+    )
+
+
+def test_pydantic_markers_do_not_reach_the_steps() -> None:
+    seen: list[object] = []
+
+    class RecordingStep(ParserStep):
+        def parse(self, input_type: FieldType, constraints: FieldConstraints, metadata: FieldMetadata) -> None:
+            seen.extend((input_type, *constraints, metadata))
+
+    class Model(BaseModel):
+        x: Annotated[int, WithAnySchema(unique=True), Gt(0)]
+
+    AnySchema(spec=Model, pipeline=ParserPipeline("auto").with_steps(RecordingStep()))
+    assert seen == [int, Gt(0), {"anyschema": {"unique": True}}]
 
 
 # --- Conflicts across sources ------------------------------------------------------------------------------------
@@ -258,6 +296,17 @@ def test_unresolvable_forward_ref_with_spec_dtype_override() -> None:
         AnySchema(spec={"x": ForwardRef("Missing")})
 
 
+def test_self_referencing_forward_ref_raises() -> None:
+    forward_ref_step = ForwardRefStep(localns={"X": ForwardRef("X")})
+    with pytest.raises(UnsupportedDTypeError, match=r"Recursive type is not supported \(field 'x'\)"):
+        AnySchema(spec={"x": ForwardRef("X")}, pipeline=ParserPipeline([forward_ref_step]))
+
+
+def test_marker_with_null_spec_namespace() -> None:
+    field = make_pipeline().parse_into_field("x", Annotated[int, WithAnySchema(unique=True)], (), {"anyschema": None})
+    assert field == AnyField(name="x", dtype=nw.Int64(), unique=True)
+
+
 @pytest.mark.parametrize("kind", KINDS_WITH_METADATA)
 def test_dtype_spec_nullable_wins(kind: SpecKind) -> None:
     spec = make_spec(
@@ -310,6 +359,10 @@ INNER_STRUCT = nw.Struct({"a": nw.Int8(), "b": nw.Categorical()})
         (list[Annotated[int, WithAnySchema(dtype="Int8"), WithAnySchema(dtype="Int16")]], nw.List(nw.Int16())),
         (list[Annotated[int, WithAnySchema(dtype="Int8"), WithAnySchema()]], nw.List(nw.Int8())),
         (Annotated[list[Annotated[str, WithAnySchema(dtype=nw.Categorical())]], MinLen(1)], nw.List(nw.Categorical())),
+        (
+            tuple[Annotated[int, WithAnySchema(dtype="Int8")], Annotated[int, WithAnySchema(dtype="Int8")]],
+            nw.Array(nw.Int8(), shape=2),
+        ),
         (InnerTD, INNER_STRUCT),
         (InnerModel, INNER_STRUCT),
         (InnerDC, INNER_STRUCT),

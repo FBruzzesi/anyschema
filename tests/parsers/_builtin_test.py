@@ -142,7 +142,7 @@ def test_parse_nested(py_type_parser: PyTypeStep, input_type: Any, expected: nw.
     assert result == expected
 
 
-@pytest.mark.parametrize("input_type", [tuple[int, str], tuple[int, str, float]])
+@pytest.mark.parametrize("input_type", [tuple[int, str], tuple[int, int, str], tuple[int, str, float]])
 def test_parse_heterogeneous_tuple_raises(py_type_parser: PyTypeStep, input_type: Any) -> None:
     with pytest.raises(UnsupportedDTypeError, match="Tuple with mixed types is not supported"):
         py_type_parser.parse(input_type, (), {})

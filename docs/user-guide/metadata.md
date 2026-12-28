@@ -839,13 +839,11 @@ The same applies to plain Python mappings and sequences of tuples.
 same way for every spec: Pydantic models, attrs classes, dataclasses, TypedDict and plain mappings.
 
 `WithAnySchema(**keys, custom=...)` takes the [supported metadata keys](#supported-metadata-keys) as keyword
-arguments (`dtype=...`, `unique=True`, `description="..."`, ...), so no `"anyschema"` namespace is needed. Any other
-metadata goes in `custom` and ends up in `AnyField.metadata`, like custom keys in `json_schema_extra` or
-attrs/dataclass `metadata`. `dtype` takes a Narwhals `DType` instance or its string representation and skips type
-parsing for that field.
+arguments. Any other metadata goes in `custom` and ends up in `AnyField.metadata`. `dtype` takes a Narwhals `DType`
+instance or its string representation and skips type parsing for that field.
 
-Everything is validated when the marker is constructed: unknown keywords (so typos fail early), an invalid `dtype`,
-and an `"anyschema"` or `"x-anyschema"` key inside `custom` all raise.
+Unknown keywords, an invalid `dtype`, and an `"anyschema"` or `"x-anyschema"` key inside `custom` raise when the marker
+is constructed. Type checkers verify the values of the other keys, anyschema does not.
 
 ```python exec="true" source="above" result="python" session="annotated-markers"
 from typing import Annotated, TypedDict
@@ -871,8 +869,6 @@ Python flattens nested `Annotated` types, so markers from a reusable alias come 
 come last. Markers are applied in that order and **the last value wins for each key**: keyword arguments (`dtype`
 included) are merged one by one, and `custom` keys are shallow-merged.
 
-Whoever writes the final annotation is always in control:
-
 ```python exec="true" source="above" result="python" session="annotated-markers-composition"
 from typing import Annotated
 
@@ -894,11 +890,9 @@ print(schema._nw_schema)
 print(schema.fields["email"])
 ```
 
-!!! note "Markers that compare equal"
-    Python caches `Annotated[...]` types and reuses a cached one when its metadata compares equal. Since `1 == True`,
-    `Annotated[int, WithAnySchema(custom={"v": True})]` written after `Annotated[int, WithAnySchema(custom={"v": 1})]`
-    gets the cached marker, with `{"v": 1}`. This only affects `custom` values that are equal across types (such as
-    `1`, `1.0` and `True`): `dtype` and the other keyword arguments are not affected.
+!!! warning "Pydantic 2.5 to 2.11"
+    With several markers and a `Field(...)` both inside `Annotated` and as the default, these versions keep only the
+    last marker. Use a single `Field(...)` there, or upgrade to Pydantic 2.12.
 
 ### Conflicts with the spec's own metadata
 

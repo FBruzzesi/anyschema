@@ -22,7 +22,7 @@ from pydantic import (
     create_model,
 )
 
-from anyschema import AnySchema
+from anyschema import AnySchema, WithAnySchema
 from anyschema.exceptions import UnsupportedDTypeError
 from anyschema.parsers import ParserPipeline, ParserStep
 from tests.conftest import (
@@ -348,6 +348,20 @@ def test_documented_name_and_metadata_differences_from_model() -> None:
     assert AnySchema(spec=Model).field("x").metadata == {"fmt": "abc"}
     assert AnySchema(spec=Model.model_json_schema()).field("X").metadata == {}
     assert AnySchema(spec=Model.model_json_schema(by_alias=False)).names() == ("x",)
+
+
+def test_documented_markers_are_not_in_json_schema() -> None:
+    class Model(BaseModel):
+        x: Annotated[int, WithAnySchema(dtype="Int8")]
+
+    assert AnySchema(spec=Model).fields["x"].dtype == nw.Int8()
+    assert AnySchema(spec=Model.model_json_schema()).fields["x"].dtype == nw.Int64()
+
+
+def test_property_with_both_namespaces_raises() -> None:
+    prop = {"type": "integer", "anyschema": {"dtype": "Int8"}, "x-anyschema": {"unique": True}}
+    with pytest.raises(ValueError, match="Field 'x' sets both"):
+        AnySchema(spec={"type": "object", "properties": {"x": prop}})
 
 
 def test_boolean_subschema_is_object() -> None:

@@ -2,13 +2,13 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any, Literal, TypeVar, get_args, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeVar, overload
 
 from narwhals.dtypes import DType
 
 from anyschema._utils import qualified_type_name
 from anyschema.serde import deserialize_dtype
-from anyschema.typing import AnySchemaMetadataKey, AnySchemaNamespaceKey
+from anyschema.typing import AnySchemaMetadata
 
 if TYPE_CHECKING:
     from collections.abc import Iterable
@@ -16,7 +16,12 @@ if TYPE_CHECKING:
     from narwhals.typing import TimeUnit
     from typing_extensions import Unpack
 
-    from anyschema.typing import AnySchemaMetadata, FieldMetadata
+    from anyschema.typing import AnySchemaMetadataKey, AnySchemaNamespaceKey, FieldMetadata
+
+_ExtraT = TypeVar("_ExtraT")
+
+_NAMESPACE_KEYS: Final[frozenset[AnySchemaNamespaceKey]] = frozenset({"anyschema", "x-anyschema"})
+_METADATA_KEYS: Final = AnySchemaMetadata.__optional_keys__
 
 
 def _get_anyschema_metadata(metadata: FieldMetadata) -> AnySchemaMetadata:
@@ -162,8 +167,13 @@ def set_anyschema_meta(
         otherwise "anyschema" is used (the default). This preserves the user's
         choice of namespace key.
     """
-    namespace_key: AnySchemaNamespaceKey = "x-anyschema" if "x-anyschema" in metadata else "anyschema"
+    namespace_key = _namespace_key(metadata)
     metadata[namespace_key] = {**metadata.get(namespace_key, {}), key: value}
+
+
+def _namespace_key(metadata: FieldMetadata) -> AnySchemaNamespaceKey:
+    """Return the namespace key to write to: the one `metadata` already uses, `"anyschema"` by default."""
+    return "x-anyschema" if "x-anyschema" in metadata else "anyschema"
 
 
 def filter_anyschema_metadata(metadata: Mapping[str, Any]) -> FieldMetadata:
@@ -182,17 +192,11 @@ def filter_anyschema_metadata(metadata: Mapping[str, Any]) -> FieldMetadata:
         >>> filter_anyschema_metadata(metadata)
         {'custom': 'value'}
     """
-    return {key: value for key, value in metadata.items() if key not in {"anyschema", "x-anyschema"}}
-
-
-_T = TypeVar("_T")
-
-_NAMESPACE_KEYS: frozenset[AnySchemaNamespaceKey] = frozenset(get_args(AnySchemaNamespaceKey))
-_METADATA_KEYS: frozenset[AnySchemaMetadataKey] = frozenset(get_args(AnySchemaMetadataKey))
+    return {key: value for key, value in metadata.items() if key not in _NAMESPACE_KEYS}
 
 
 def ensure_dtype(into_dtype: object) -> DType:
-    """Return `into_dtype` as a Narwhals `DType`, deserializing it first if it is a string.
+    """Return `into_dtype` as a Narwhals `DType`, deserializing strings.
 
     Raises:
         TypeError: If `into_dtype` is neither a `DType` instance nor a `str`.
@@ -209,25 +213,23 @@ def ensure_dtype(into_dtype: object) -> DType:
     raise TypeError(msg)
 
 
-@dataclass(frozen=True, init=False, repr=False)
+# `eq=False`: `typing` caches `Annotated[...]` by equality, so a marker would be swapped for an equal one, and
+# `nw.List(nw.Datetime) == nw.List(nw.Datetime("ms"))`.
+@dataclass(frozen=True, init=False, repr=False, eq=False)
 class WithAnySchema:
-    """`Annotated` marker that sets the anyschema dtype and metadata of a field, for any spec.
+    """`Annotated` marker that sets the dtype and metadata of a field, for any spec.
 
-    Keyword arguments are the anyschema metadata keys (`dtype`, `nullable`, `unique`, `description`, `time_zone`,
-    ...). Any other metadata goes in `custom` and ends up in [`AnyField.metadata`][anyschema.AnyField]. A `dtype`
-    skips type parsing for that field.
-
-    Nested markers (e.g. inside `list[...]`) can only set `dtype`. Every other key is only valid at the field level:
-    in the `Annotated` layers of a field type, optionally wrapped in a single `| None`.
+    Every key is valid at the field level: in the `Annotated` layers of a field type, optionally wrapped in a single
+    `| None`. Deeper markers (e.g. inside `list[...]`) can only set `dtype`.
 
     Arguments:
-        custom: Custom metadata, copied on construction.
-        **anyschema: Anyschema metadata keys. A `dtype` string is deserialized on construction (see
-            [`deserialize_dtype`][anyschema.serde.deserialize_dtype]).
+        custom: Metadata for [`AnyField.metadata`][anyschema.AnyField]. Copied.
+        **anyschema_metadata: The [`AnySchemaMetadata`][anyschema.typing.AnySchemaMetadata] keys. `dtype` replaces type
+            parsing.
 
     Raises:
-        TypeError: On an unknown keyword argument, if `custom` is not a mapping or contains an `"anyschema"` /
-            `"x-anyschema"` key, or if `dtype` is neither a `DType` instance nor a `str`.
+        TypeError: On an unknown keyword argument, a `custom` that is not a mapping or has an `"anyschema"` /
+            `"x-anyschema"` key, or a `dtype` that is neither a `DType` instance nor a `str`.
         UnsupportedDTypeError: If `dtype` is a string that cannot be deserialized.
 
     Examples:
@@ -250,11 +252,13 @@ class WithAnySchema:
         AnyField(name='email', dtype=String, nullable=False, unique=True, description='Primary email', metadata={'pii': True})
     """  # noqa: E501
 
-    anyschema: AnySchemaMetadata
+    anyschema_metadata: AnySchemaMetadata
     custom: Mapping[str, Any]
 
-    def __init__(self, *, custom: Mapping[str, Any] | None = None, **anyschema: Unpack[AnySchemaMetadata]) -> None:
-        if unknown := sorted(anyschema.keys() - _METADATA_KEYS):
+    def __init__(
+        self, *, custom: Mapping[str, Any] | None = None, **anyschema_metadata: Unpack[AnySchemaMetadata]
+    ) -> None:
+        if unknown := sorted(anyschema_metadata.keys() - _METADATA_KEYS):
             msg = (
                 f"Unknown anyschema metadata key(s): {', '.join(map(repr, unknown))}. "
                 f"Expected any of {', '.join(map(repr, sorted(_METADATA_KEYS)))}; pass other metadata via `custom=`."
@@ -270,32 +274,28 @@ class WithAnySchema:
                 "metadata as keyword arguments instead, e.g. `WithAnySchema(unique=True)`."
             )
             raise TypeError(msg)
-        if "dtype" in anyschema:
-            anyschema["dtype"] = ensure_dtype(anyschema["dtype"])
-        object.__setattr__(self, "anyschema", anyschema)  # `**anyschema` is already a fresh dict
+        if "dtype" in anyschema_metadata:
+            anyschema_metadata["dtype"] = ensure_dtype(anyschema_metadata["dtype"])
+        object.__setattr__(self, "anyschema_metadata", anyschema_metadata)
         object.__setattr__(self, "custom", dict(custom))
 
     @property
     def dtype(self) -> DType | None:
-        """The Narwhals dtype set by the marker, if any."""
-        dtype = self.anyschema.get("dtype")
-        return dtype if isinstance(dtype, DType) else None
-
-    def __hash__(self) -> int:
-        # Python 3.10 hashes `Union` args and values may be unhashable (e.g. `dict`): hash the keys only.
-        return hash((frozenset(self.anyschema), frozenset(self.custom)))
+        """The dtype set by the marker, if any."""
+        dtype = self.anyschema_metadata.get("dtype")
+        return dtype if isinstance(dtype, DType) else None  # always a `DType` here, narrowed for type checkers
 
     def __repr__(self) -> str:
-        args = [f"{key}={value!r}" for key, value in self.anyschema.items()]
+        args = [f"{key}={value!r}" for key, value in self.anyschema_metadata.items()]
         if self.custom:
             args.append(f"custom={self.custom!r}")
         return f"{type(self).__name__}({', '.join(args)})"
 
 
-def partition_markers(extras: Iterable[_T]) -> tuple[tuple[WithAnySchema, ...], tuple[_T, ...]]:
-    """Split `Annotated` extras into `(markers, everything else)`, keeping their order."""
+def partition_extras(extras: Iterable[_ExtraT]) -> tuple[tuple[WithAnySchema, ...], tuple[_ExtraT, ...]]:
+    """Split `Annotated` extras into `(markers, everything else)`, in order."""
     markers: list[WithAnySchema] = []
-    others: list[_T] = []
+    others: list[_ExtraT] = []
     for extra in extras:
         if isinstance(extra, WithAnySchema):
             markers.append(extra)
@@ -305,14 +305,7 @@ def partition_markers(extras: Iterable[_T]) -> tuple[tuple[WithAnySchema, ...], 
 
 
 def merge_field_markers(field_name: str, metadata: FieldMetadata, markers: Iterable[WithAnySchema]) -> FieldMetadata:
-    """Merge field-level markers into a copy of the spec's own field metadata.
-
-    The last marker wins per key: anyschema keys one by one, `custom` keys shallow-merged.
-
-    Arguments:
-        field_name: The field name, used in error messages.
-        metadata: The spec's own field metadata, with at most one of the `"anyschema"` / `"x-anyschema"` keys.
-        markers: The field-level markers, innermost first.
+    """Merge field-level markers, innermost first, into a copy of the spec's own metadata. The last one wins per key.
 
     Raises:
         ValueError: If a key is set both by a marker and by the spec's own metadata, even with equal values.
@@ -320,7 +313,7 @@ def merge_field_markers(field_name: str, metadata: FieldMetadata, markers: Itera
     marker_anyschema: AnySchemaMetadata = {}
     marker_custom: dict[str, Any] = {}
     for marker in markers:
-        marker_anyschema.update(marker.anyschema)
+        marker_anyschema.update(marker.anyschema_metadata)
         marker_custom.update(marker.custom)
 
     spec_anyschema = _get_anyschema_metadata(metadata)
@@ -336,5 +329,4 @@ def merge_field_markers(field_name: str, metadata: FieldMetadata, markers: Itera
         )
         raise ValueError(msg)
 
-    namespace_key: AnySchemaNamespaceKey = "x-anyschema" if "x-anyschema" in metadata else "anyschema"
-    return {**metadata, **marker_custom, namespace_key: {**(metadata.get(namespace_key) or {}), **marker_anyschema}}
+    return {**metadata, **marker_custom, _namespace_key(metadata): {**spec_anyschema, **marker_anyschema}}

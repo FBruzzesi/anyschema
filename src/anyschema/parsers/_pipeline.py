@@ -16,7 +16,7 @@ from anyschema._metadata import (
 )
 from anyschema._utils import qualified_type_name
 from anyschema.exceptions import UnsupportedDTypeError
-from anyschema.parsers._annotated import AnnotatedStep, field_contains_none, split_field_markers
+from anyschema.parsers._annotated import AnnotatedStep, extract_field_markers, field_contains_none
 from anyschema.parsers._base import ParserStep
 from anyschema.parsers._builtin import PyTypeStep
 from anyschema.parsers._forward_ref import ForwardRefStep
@@ -262,10 +262,9 @@ class ParserPipeline:
         Otherwise the field is nullable when its field-level type contains `None`, with or without a `dtype` override:
         `T | None` and `Literal[..., None]` are nullable, `list[T | None]` is not.
 
-        Field-level [`WithAnySchema`][anyschema.WithAnySchema] markers (in the `Annotated` layers of `input_type`,
-        optionally wrapped in a single `| None`) are merged into `metadata` in order, the last value winning per key.
-        Field-level forward references are resolved first with the pipeline's `ForwardRefStep`, so markers inside them
-        count as field level too.
+        Field-level [`WithAnySchema`][anyschema.WithAnySchema] markers are merged into the metadata, the last value
+        winning per key. The pipeline's `ForwardRefStep` resolves field-level forward references first, so markers
+        inside them count too.
 
         Arguments:
             name: The name of the field.
@@ -306,22 +305,22 @@ class ParserPipeline:
             raise ValueError(msg)
 
         forward_ref_step = next((step for step in self.steps if isinstance(step, ForwardRefStep)), None)
-        # An unresolvable ref stays as is: it only raises if it needs parsing, which a `dtype` override skips.
-        input_type, markers = split_field_markers(input_type, forward_ref_step.resolve if forward_ref_step else None)
-        if markers:
-            metadata = merge_field_markers(name, metadata, markers)
-
-        # Custom steps may write into `metadata` (e.g. `nullable`), so work on a copy.
-        metadata = dict(metadata)
-        if (into_dtype := get_anyschema_value_by_key(metadata, key="dtype")) is not None:
-            dtype = ensure_dtype(into_dtype)
-        else:
-            try:
-                dtype = self.parse(input_type, constraints, metadata, strict=True)
-            except RecursionError:
-                # shortcut: a type nested ~1000 levels deep (not recursive) gets this message too, unrealistic.
-                msg = f"Recursive type is not supported (field '{name}'): a dataframe schema cannot represent it."
-                raise UnsupportedDTypeError(msg) from None
+        try:
+            input_type, markers = extract_field_markers(
+                input_type, forward_ref_step.resolve if forward_ref_step else None
+            )
+            # Custom steps may write into `metadata` (e.g. `nullable`), so work on a copy.
+            metadata = merge_field_markers(name, metadata, markers) if markers else dict(metadata)
+            into_dtype = get_anyschema_value_by_key(metadata, key="dtype")
+            dtype = (
+                self.parse(input_type, constraints, metadata, strict=True)
+                if into_dtype is None
+                else ensure_dtype(into_dtype)
+            )
+        except RecursionError:
+            # shortcut: a type nested ~1000 levels deep (not recursive) gets this message too, unrealistic.
+            msg = f"Recursive type is not supported (field '{name}'): a dataframe schema cannot represent it."
+            raise UnsupportedDTypeError(msg) from None
 
         nullable = get_anyschema_value_by_key(metadata, key="nullable")
         if nullable is None:

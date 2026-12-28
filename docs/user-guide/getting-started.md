@@ -339,6 +339,8 @@ applies when it is set on the property itself: inside a `$defs` entry it is igno
 
     - `model_json_schema()` names fields by their alias. Pass `by_alias=False` to keep the Python field names.
     - Custom `json_schema_extra` keys outside `anyschema`/`x-anyschema` are not read into the field metadata.
+    - Pydantic does not write [`WithAnySchema`][anyschema.WithAnySchema] markers to the JSON Schema. Use
+        `json_schema_extra={"anyschema": {...}}` to keep that metadata.
 
 Each property subschema is converted by the [`JsonSchemaStep`][api-jsonschema-step] parser step, which recurses
 through the pipeline for nested subschemas. To customize how a fragment is converted (e.g. map

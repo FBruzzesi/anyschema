@@ -9,7 +9,7 @@ from typing_extensions import get_type_hints
 
 from anyschema._dependencies import is_jsonschema
 from anyschema._jsonschema import RefInliner, allows_null, extract_field_metadata, is_subschema_mapping
-from anyschema._metadata import get_anyschema_value_by_key, partition_markers, set_anyschema_meta
+from anyschema._metadata import get_anyschema_value_by_key, partition_extras, set_anyschema_meta
 
 if TYPE_CHECKING:
     from collections.abc import Container
@@ -256,7 +256,7 @@ def pydantic_adapter(spec: type[BaseModel]) -> FieldSpecIterable:
     """
     for field_name, field_info in spec.model_fields.items():
         # Pydantic moves the outermost `Annotated` extras into `metadata`: put the markers back into the type.
-        markers, constraints = partition_markers(field_info.metadata)
+        markers, constraints = partition_extras(field_info.metadata)
         field_type = Annotated[(field_info.annotation, *markers)] if markers else field_info.annotation  # pyrefly: ignore[not-a-type]
 
         json_schema_extra = field_info.json_schema_extra

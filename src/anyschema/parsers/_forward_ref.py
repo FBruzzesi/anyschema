@@ -72,7 +72,6 @@ class ForwardRefStep(ParserStep):
             "Set": set,
             "Union": typing.Union,
             "Tuple": tuple,
-            # anyschema markers
             "WithAnySchema": WithAnySchema,
         }
 

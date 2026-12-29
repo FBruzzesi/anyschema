@@ -33,4 +33,4 @@ docs-build:
 
 setup-release:
 	python bump-version.py $(ARG)
-	gh pr create --title "release: Bump version to " --body "Bump version" --base main --label release
+	gh pr create --title "$$(git log -1 --format=%s)" --body "Bump version" --base main --label release

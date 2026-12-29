@@ -110,7 +110,7 @@ def _iter_dtypes(dtype: IntoDType) -> Iterator[IntoDType]:
         yield from _iter_dtypes(dtype.value)
 
 
-# Below these versions narwhals gives `pl.Unknown` for the dtype (or raises its own error for `Map`).
+# Below these versions narwhals silently gives `pl.Unknown`, or raises its own error for `Map`.
 POLARS_MIN_VERSION_BY_DTYPE: Final[Mapping[type[DType], VersionTuple]] = {
     nw.Int128: (1, 18, 0),  # https://github.com/pola-rs/polars/pull/20232
     nw.UInt128: (1, 34, 0),  # https://github.com/pola-rs/polars/pull/24346
@@ -127,8 +127,8 @@ def _is_tz_aware_datetime(dtype: IntoDType) -> TypeGuard[nw.Datetime]:
 def _to_duckdb_type(dtype: IntoDType) -> DuckDBPyType:
     """Convert a dtype, and every dtype nested in it, to a DuckDB type.
 
-    Not left to narwhals: it needs a live relation to resolve tz-aware datetimes, quotes enum categories with repr, and
-    reverses the shape of multi-dimensional arrays.
+    narwhals needs a live relation for tz-aware datetimes, quotes enum categories with repr, and reverses the shape of
+    multi-dimensional arrays, so it only converts the remaining dtypes.
 
     Raises:
         UnsupportedDTypeError: If the dtype has no DuckDB equivalent.
@@ -685,8 +685,8 @@ class AnySchema:
     ) -> dict[str, str | pd.ArrowDtype | type]:
         """Converts input model into mapping of {field_name: pandas_dtype}.
 
-        A top-level `Enum` becomes a pandas `CategoricalDtype`. A nested one becomes a dictionary-encoded string, which
-        does not keep the categories.
+        A top-level `Enum` becomes a pandas `CategoricalDtype`. A nested one becomes a dictionary-encoded string and
+        loses its categories.
 
         Arguments:
             dtype_backend: which kind of data type backend to use.
@@ -750,11 +750,11 @@ class AnySchema:
         for name, dtype in self._nw_schema.items():
             for nested_dtype in _iter_dtypes(dtype):
                 # `base_type()` also matches class-form children such as `nw.List(nw.Float16)`.
-                dtype_cls = nested_dtype.base_type()
-                min_version = POLARS_MIN_VERSION_BY_DTYPE.get(dtype_cls)
+                base_type = nested_dtype.base_type()
+                min_version = POLARS_MIN_VERSION_BY_DTYPE.get(base_type)
                 if min_version is not None and polars_version < min_version:
                     msg = (
-                        f"{dtype_cls.__name__} needs polars>={'.'.join(map(str, min_version))}, "
+                        f"{base_type.__name__} needs polars>={'.'.join(map(str, min_version))}, "
                         f"found {pl.__version__} (field '{name}')"
                     )
                     raise UnsupportedDTypeError(msg)
@@ -875,7 +875,7 @@ class AnySchema:
         from narwhals.utils import Version
         from pyspark.sql import SparkSession, types
 
-        # NOTE: narwhals reads the session only for timezone-aware datetimes, and starting one can boot a JVM.
+        # NOTE: Only timezone-aware datetimes need a session, and starting one can boot a JVM.
         needs_session = any(
             _is_tz_aware_datetime(nested_dtype)
             for field in self._fields.values()

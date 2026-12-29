@@ -62,10 +62,8 @@ class PyTypeStep(ParserStep):
         Returns:
             A Narwhals DType if this parser can handle the type, None otherwise.
         """
-        # Handle generic types first: list[T], tuple[T, ...], Sequence[T], Iterable[T], dict[K, V], Literal[...]
-        # Note: In Python 3.10, generic aliases like list[int] pass isinstance(input_type, type),
-        # but they cannot be used with issubclass() against abstract base classes like Sequence/Iterable.
-        # Checking get_origin() first avoids this issue.
+        # Before the class checks: on Python 3.10 `list[int]` passes `isinstance(input_type, type)`, but `issubclass`
+        # raises for it.
         if (origin := get_origin(input_type)) is not None:
             return self._parse_generic(input_type, origin, constraints, metadata)
 
@@ -73,9 +71,8 @@ class PyTypeStep(ParserStep):
         if input_type is object or input_type is Any or input_type is typing_extensions.Any:
             return nw.Object()
 
-        # Now handle actual classes (not generic aliases)
         if isinstance(input_type, type):
-            # NOTE: The order is quite important. In fact:
+            # The order matters:
             #   * issubclass(MyEnum(str, Enum), str) -> True
             #   * issubclass(bool, int) -> True
             #   * issubclass(TypedDict, dict) -> True
@@ -164,11 +161,11 @@ class PyTypeStep(ParserStep):
 
         return nw.List(inner_dtype)
 
-    def _parse_mapping(self, input_type: FieldType, origin: Any, metadata: FieldMetadata) -> DType:
+    def _parse_mapping(self, input_type: FieldType, origin: object, metadata: FieldMetadata) -> DType:
         """Parse a typed mapping into a `Map`, and a bare one (`typing.Dict`) into an empty `Struct`.
 
         Raises:
-            UnsupportedDTypeError: If the key is nullable or parses to `Object`, or there are not two type arguments.
+            UnsupportedDTypeError: If the key is nullable or an `Object`, or the number of type arguments is wrong.
         """
         if not (args := get_args(input_type)):
             return nw.Struct([])

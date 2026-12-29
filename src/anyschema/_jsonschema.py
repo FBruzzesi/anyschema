@@ -27,14 +27,14 @@ __all__ = (
     "union_branches",
 )
 
-_SUBSCHEMAS_BY_NAME_KEYWORDS: Final = frozenset({"properties", "patternProperties"})
-"""Keywords that hold a mapping of subschemas, unlike the ones that hold a subschema or a list of them."""
+_NAMED_SUBSCHEMAS_KEYWORDS: Final = frozenset({"properties", "patternProperties"})
+"""Keywords that map names (or patterns) to subschemas. The others hold one subschema or a list."""
 
 _MAP_KEYWORDS: Final = frozenset({"additionalProperties", "patternProperties"})
-"""Keywords that hold the value schemas of a mapping. They are ignored next to `properties`."""
+"""Keywords that hold the value schemas of a mapping. Ignored next to `properties`."""
 
 _SUBSCHEMA_KEYWORDS: Final = (
-    frozenset({"items", "prefixItems", "anyOf", "oneOf", "allOf"}) | _SUBSCHEMAS_BY_NAME_KEYWORDS | _MAP_KEYWORDS
+    frozenset({"items", "prefixItems", "anyOf", "oneOf", "allOf", "properties"}) | _MAP_KEYWORDS
 )
 """Keywords whose subschemas are inlined.
 
@@ -105,12 +105,12 @@ class RefInliner:
                 self._inlined_definitions[ref] = self._inline_schema(self._definition(ref))
             return _merge_keywords(self._inlined_definitions[ref], self._inline_schema(_without(schema, {"$ref"})))
         inlined_keywords: dict[str, object] = {}
-        for keyword in _converted_keywords(schema):
-            value = schema[keyword]
-            if keyword in _SUBSCHEMAS_BY_NAME_KEYWORDS and is_subschema_mapping(value):
-                inlined_keywords[keyword] = {name: self.inline(subschema) for name, subschema in value.items()}
+        for keyword in _dtype_keywords(schema):
+            subschemas = schema[keyword]
+            if keyword in _NAMED_SUBSCHEMAS_KEYWORDS and is_subschema_mapping(subschemas):
+                inlined_keywords[keyword] = {name: self.inline(subschema) for name, subschema in subschemas.items()}
             else:
-                inlined_keywords[keyword] = self.inline(value)
+                inlined_keywords[keyword] = self.inline(subschemas)
         return {**schema, **inlined_keywords}
 
     def _is_recursive(self, ref: str) -> bool:
@@ -128,7 +128,7 @@ class RefInliner:
         return False
 
 
-def _converted_keywords(schema: JsonSchema) -> frozenset[str]:
+def _dtype_keywords(schema: JsonSchema) -> frozenset[str]:
     """Return the keywords of `schema` whose subschemas affect its dtype: a recursive `$ref` in others is harmless."""
     keywords = _SUBSCHEMA_KEYWORDS & schema.keys()
     return keywords - _MAP_KEYWORDS if "properties" in schema else keywords
@@ -151,9 +151,9 @@ def _iter_refs(value: object) -> Iterator[str]:
     elif is_subschema_mapping(value):
         if isinstance(ref := value.get("$ref"), str):
             yield ref
-        for keyword in _converted_keywords(value):
+        for keyword in _dtype_keywords(value):
             subschemas = value[keyword]
-            if keyword in _SUBSCHEMAS_BY_NAME_KEYWORDS and is_subschema_mapping(subschemas):
+            if keyword in _NAMED_SUBSCHEMAS_KEYWORDS and is_subschema_mapping(subschemas):
                 subschemas = list(subschemas.values())
             yield from _iter_refs(subschemas)
 

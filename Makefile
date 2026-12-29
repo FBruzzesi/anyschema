@@ -32,9 +32,5 @@ docs-build:
 	uv run --group docs zensical build --strict
 
 setup-release:
-	git checkout main
-	git fetch upstream
-	git reset --hard upstream/main
-	git checkout -b bump-version
 	python bump-version.py $(ARG)
 	gh pr create --title "release: Bump version to " --body "Bump version" --base main --label release

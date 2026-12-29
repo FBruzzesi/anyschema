@@ -52,6 +52,11 @@ def pipeline() -> ParserPipeline:
         ({"type": "object", "additionalProperties": {"type": "integer"}}, nw.Map(nw.String(), nw.Int64())),
         ({"type": "object", "additionalProperties": True}, nw.Map(nw.String(), nw.Object())),
         ({"type": "object", "additionalProperties": False}, nw.Struct([])),
+        ({"type": "object", "additionalProperties": None, "patternProperties": []}, nw.Struct([])),  # malformed
+        (
+            {"allOf": [{"type": "object", "patternProperties": []}, {"patternProperties": []}]},
+            nw.Struct([]),
+        ),  # malformed
         ({"type": "object", "patternProperties": {"^a": {"type": "integer"}}}, nw.Map(nw.String(), nw.Int64())),
         (
             {"type": "object", "patternProperties": {"^a": {"type": "integer"}}, "additionalProperties": False},
@@ -224,6 +229,15 @@ def test_jsonschema_step_nested_field_metadata(pipeline: ParserPipeline) -> None
         ({"type": "array", "prefixItems": [{"type": "integer"}, {"type": "string"}]}, "Tuple with mixed types"),
         (
             {"type": "object", "patternProperties": {"^a": {"type": "integer"}, "^b": {"type": "string"}}},
+            "Mapping with mixed value types",
+        ),
+        (
+            {
+                "allOf": [
+                    {"type": "object", "patternProperties": {"^a": {"type": "integer"}}},
+                    {"patternProperties": {"^b": {"type": "string"}}},
+                ]
+            },
             "Mapping with mixed value types",
         ),
         ({"allOf": [{"anyOf": [_A, _B]}, {"anyOf": [_B]}]}, "more than one `anyOf`"),

@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal  # noqa: TC003 (pydantic resolves annotations at runtime)
 from enum import Enum, IntEnum, IntFlag
 from importlib.metadata import version
@@ -212,6 +212,18 @@ class _RoundTripModel(BaseModel):
     address_by_code: dict[Annotated[str, Field(pattern="^a")], _RoundTripAddress]
 
 
+class _RoundTripMapKeys(BaseModel):
+    """Keys that Pydantic describes with `propertyNames`."""
+
+    by_role: dict[Literal["admin", "user"], int]
+    by_const: dict[Literal["admin"], int]
+    by_status: dict[_RoundTripStatus, int]
+    by_level: dict[_RoundTripLevel, int]
+    by_date: dict[date, int]
+    by_datetime: dict[datetime, int] = Field(json_schema_extra={"anyschema": {"time_zone": "UTC"}})
+    by_bytes: dict[bytes, int]
+
+
 class _RoundTripLink(BaseModel):
     """Instance data that looks like a `$ref` is not a reference."""
 
@@ -229,11 +241,15 @@ _REQUIRES_PYDANTIC_2_11 = pytest.mark.skipif(
     parse_version(version("pydantic")) < (2, 11),
     reason="Older versions emit no `additionalProperties` for `Any` values",
 )
+_REQUIRES_PYDANTIC_2_10_3 = pytest.mark.skipif(
+    parse_version(version("pydantic")) < (2, 10, 3), reason="Older versions emit no `propertyNames` for some keys"
+)
 _ROUND_TRIP_MODELS: list[type[BaseModel] | Any] = [
     PydanticStudent,
     PydanticEventWithTimeMetadata,
     PydanticEventWithXAnyschema,
     _RoundTripModel,
+    pytest.param(_RoundTripMapKeys, marks=_REQUIRES_PYDANTIC_2_10_3),
     pytest.param(
         _RoundTripLink,
         marks=_REQUIRES_PYDANTIC_2_11,

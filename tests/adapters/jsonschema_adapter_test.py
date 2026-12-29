@@ -115,11 +115,19 @@ def test_jsonschema_adapter_keeps_ref_in_instance_data(keyword: str, value: obje
     assert next(jsonschema_adapter(json_object_schema({"x": prop})))[1] == prop
 
 
-def test_jsonschema_adapter_inlines_map_values() -> None:
-    ref = {"$ref": "#/$defs/Address"}
+def test_jsonschema_adapter_inlines_map_keys_and_values() -> None:
+    ref, code = {"$ref": "#/$defs/Address"}, {"enum": ["a", "b"]}
     addresses = {"type": "object", "additionalProperties": ref, "patternProperties": {"^a": ref}}
-    spec = json_object_schema({"addresses": addresses}, **{"$defs": {"Address": _ADDRESS}})
-    expected = {"type": "object", "additionalProperties": _ADDRESS, "patternProperties": {"^a": _ADDRESS}}
+    spec = json_object_schema(
+        {"addresses": {**addresses, "propertyNames": {"$ref": "#/$defs/Code"}}},
+        **{"$defs": {"Address": _ADDRESS, "Code": code}},
+    )
+    expected = {
+        "type": "object",
+        "additionalProperties": _ADDRESS,
+        "patternProperties": {"^a": _ADDRESS},
+        "propertyNames": code,
+    }
     assert next(jsonschema_adapter(spec))[1] == expected
 
 

@@ -51,6 +51,23 @@ def pipeline() -> ParserPipeline:
         ({"type": "object"}, nw.Struct([])),
         ({"type": "object", "additionalProperties": {"type": "integer"}}, nw.Map(nw.String(), nw.Int64())),
         ({"type": "object", "additionalProperties": True}, nw.Map(nw.String(), nw.Object())),
+        (
+            {"type": "object", "additionalProperties": {"type": "integer"}, "propertyNames": {"enum": ["a", "b"]}},
+            nw.Map(nw.Enum(["a", "b"]), nw.Int64()),
+        ),
+        (
+            {"type": "object", "additionalProperties": {"type": "integer"}, "propertyNames": {"const": "a"}},
+            nw.Map(nw.Enum(["a"]), nw.Int64()),
+        ),
+        (
+            {"type": "object", "additionalProperties": {"type": "integer"}, "propertyNames": {"format": "date"}},
+            nw.Map(nw.Date(), nw.Int64()),
+        ),
+        (
+            {"type": "object", "additionalProperties": {"type": "integer"}, "propertyNames": {"maxLength": 3}},
+            nw.Map(nw.String(), nw.Int64()),
+        ),
+        ({"type": "object", "propertyNames": {"enum": ["a"]}}, nw.Struct([])),  # no value schema
         ({"type": "object", "additionalProperties": False}, nw.Struct([])),
         ({"type": "object", "additionalProperties": None, "patternProperties": []}, nw.Struct([])),  # malformed
         (
@@ -239,6 +256,10 @@ def test_jsonschema_step_nested_field_metadata(pipeline: ParserPipeline) -> None
                 ]
             },
             "Mapping with mixed value types",
+        ),
+        (
+            {"type": "object", "additionalProperties": {"type": "integer"}, "propertyNames": {"type": "null"}},
+            "Map keys cannot be Object",
         ),
         ({"allOf": [{"anyOf": [_A, _B]}, {"anyOf": [_B]}]}, "more than one `anyOf`"),
         ({"allOf": [{"oneOf": [_A]}, {"allOf": [{"oneOf": [_B]}]}]}, "more than one `oneOf`"),

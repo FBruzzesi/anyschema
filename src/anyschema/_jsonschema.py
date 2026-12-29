@@ -22,6 +22,7 @@ __all__ = (
     "extract_field_metadata",
     "is_null_only",
     "is_subschema_mapping",
+    "map_key_schema",
     "map_value_schemas",
     "merge_all_of",
     "union_branches",
@@ -30,8 +31,8 @@ __all__ = (
 _NAMED_SUBSCHEMAS_KEYWORDS: Final = frozenset({"properties", "patternProperties"})
 """Keywords that map names (or patterns) to subschemas. The others hold one subschema or a list."""
 
-_MAP_KEYWORDS: Final = frozenset({"additionalProperties", "patternProperties"})
-"""Keywords that hold the value schemas of a mapping. Ignored next to `properties`."""
+_MAP_KEYWORDS: Final = frozenset({"additionalProperties", "patternProperties", "propertyNames"})
+"""Keywords that hold the key and value schemas of a mapping. Ignored next to `properties`."""
 
 _SUBSCHEMA_KEYWORDS: Final = (
     frozenset({"items", "prefixItems", "anyOf", "oneOf", "allOf", "properties"}) | _MAP_KEYWORDS
@@ -132,6 +133,12 @@ def _dtype_keywords(schema: JsonSchema) -> frozenset[str]:
     """Return the keywords of `schema` whose subschemas affect its dtype: a recursive `$ref` in others is harmless."""
     keywords = _SUBSCHEMA_KEYWORDS & schema.keys()
     return keywords - _MAP_KEYWORDS if "properties" in schema else keywords
+
+
+def map_key_schema(schema: JsonSchema) -> JsonSchema:
+    """Return the key schema of a mapping: its `propertyNames`, as a string unless they set a `type`."""
+    property_names = schema.get("propertyNames")
+    return {"type": "string", **(property_names if is_subschema_mapping(property_names) else {})}
 
 
 def map_value_schemas(schema: JsonSchema) -> list[JsonSchema]:

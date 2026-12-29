@@ -180,11 +180,25 @@ class PyTypeStep(ParserStep):
             msg = f"Map keys cannot be null: {input_type}"
             raise UnsupportedDTypeError(msg)
         key_dtype = self.pipeline.parse(key_type, constraints=(), metadata=metadata, strict=True)
-        if isinstance(key_dtype, nw.Object):  # `nw.Map` raises a bare TypeError for it
-            msg = f"Map keys cannot be Object: {input_type}"
-            raise UnsupportedDTypeError(msg)
         value_dtype = self.pipeline.parse(value_type, constraints=(), metadata=metadata, strict=True)
-        return nw.Map(key_dtype, value_dtype)
+        return make_map(key_dtype, value_dtype, input_type)
+
+
+def make_map(key_dtype: DType, value_dtype: DType, source: FieldType) -> nw.Map:
+    """Build a `Map`.
+
+    Arguments:
+        key_dtype: The dtype of the keys.
+        value_dtype: The dtype of the values.
+        source: The type or schema the mapping comes from, for the error message.
+
+    Raises:
+        UnsupportedDTypeError: If the key is an `Object`, for which `nw.Map` raises a bare `TypeError`.
+    """
+    if isinstance(key_dtype, nw.Object):
+        msg = f"Map keys cannot be Object: {source}"
+        raise UnsupportedDTypeError(msg)
+    return nw.Map(key_dtype, value_dtype)
 
 
 def parse_enum_values(

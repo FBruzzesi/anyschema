@@ -303,12 +303,12 @@ print(schema.to_arrow())
 ```
 
 Local `$ref`s (including a root `$ref`), `allOf`, nested objects, arrays, enums and integer bounds are supported, so
-`exclusiveMinimum: 0` turns `age` into an unsigned integer. An object without `properties`
-becomes a `Map` with `String` keys when it has `additionalProperties` or `patternProperties`, and an empty `Struct`
-otherwise. A field is nullable only when its own schema allows `null`
-(a `null` in `items` makes only the elements nullable), and the `required` keyword is ignored. `anyschema` metadata
-applies when it is set on the property itself: inside a `$defs` entry it is ignored, as for a nested model. A recursive
-`$ref` raises `UnsupportedDTypeError`, as a self-referencing model does (see
+`exclusiveMinimum: 0` turns `age` into an unsigned integer. An object without `properties` becomes a `Map` when
+it has `additionalProperties` or `patternProperties`, and an empty `Struct` otherwise. `Map` keys are `String`, or the
+dtype that `propertyNames` describes. A field is nullable
+only when its own schema allows `null` (a `null` in `items` makes only the elements nullable), and the `required`
+keyword is ignored. `anyschema` metadata applies when it is set on the property itself: inside a `$defs` entry it is
+ignored, as for a nested model. A recursive `$ref` raises `UnsupportedDTypeError`, as a self-referencing model does (see
 [Recursive definitions](#recursive-definitions)). To start from a raw JSON document, decode it with `json.loads` first.
 
 !!! note "Differences from the original Pydantic model"
@@ -329,7 +329,8 @@ applies when it is set on the property itself: inside a `$defs` entry it is igno
     | `Literal[Color.RED]` | `Enum` of all `Color` values | `Enum` of `"red"` |
     | nested `RootModel[T]` | `Struct` with a `root` field | dtype of `T` |
     | `NamedTuple` with one item type | `List(Object)` | `Array` |
-    | `dict[K, V]` with non-string `K` | `Map(K, V)` | `Map(String, V)` |
+    | `dict[K, V]` with `int`, `float`, `bool`, `Decimal`, `tuple` or `Literal[1]` keys | `Map(K, V)` | `Map(String, V)` |
+    | `dict[K, V]` with string `Literal`, `Enum`, date, time or `bytes` keys and Pydantic < 2.10.3 | `Map(K, V)` | `Map(String, V)` |
     | bare `dict` | `Struct({})` | `Map(String, Object)` (`Struct({})` with Pydantic < 2.11) |
     | `dict[str, Any]` with Pydantic < 2.11 | `Map(String, Object)` | `Struct({})` |
 

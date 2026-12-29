@@ -114,5 +114,5 @@ def test_to_duckdb_tz_aware_non_us_raises() -> None:
 def test_to_duckdb_unsupported_dtype_raises(dtype: IntoDType) -> None:
     schema = AnySchema(spec=nw.Schema({"x": dtype}))
 
-    with pytest.raises(UnsupportedDTypeError, match="has no DuckDB equivalent"):
+    with pytest.raises(UnsupportedDTypeError, match=r"has no DuckDB equivalent \(field '\w+'\)"):
         schema.to_duckdb()

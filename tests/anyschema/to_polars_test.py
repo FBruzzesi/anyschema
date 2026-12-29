@@ -9,7 +9,7 @@ from narwhals.utils import parse_version
 from pydantic import BaseModel
 
 from anyschema import AnySchema
-from anyschema._anyschema import POLARS_HAS_FLOAT_16, POLARS_HAS_MAP
+from anyschema._anyschema import POLARS_MIN_VERSION_BY_DTYPE
 from anyschema.exceptions import UnsupportedDTypeError
 
 pytest.importorskip("polars")
@@ -79,12 +79,12 @@ def test_int_enum_to_polars() -> None:
 POLARS_VERSION = parse_version(pl.__version__)
 
 
-@pytest.mark.skipif(POLARS_VERSION < POLARS_HAS_FLOAT_16, reason="`Float16` needs polars>=1.36")
+@pytest.mark.skipif(POLARS_MIN_VERSION_BY_DTYPE[nw.Float16] > POLARS_VERSION, reason="`Float16` needs polars>=1.36")
 def test_float16_to_polars() -> None:
     assert AnySchema(spec=Schema({"f": nw.Float16()})).to_polars() == pl.Schema({"f": pl.Float16()})
 
 
-@pytest.mark.skipif(POLARS_VERSION < POLARS_HAS_MAP, reason="`Map` needs polars>=2.0")
+@pytest.mark.skipif(POLARS_MIN_VERSION_BY_DTYPE[nw.Map] > POLARS_VERSION, reason="`Map` needs polars>=2.0")
 def test_map_to_polars() -> None:
     spec = Schema({"m": nw.Map(nw.String(), nw.Int64())})
 
@@ -100,6 +100,7 @@ def test_map_to_polars() -> None:
         ("1.35.0", nw.Float16(), r"Float16 needs polars>=1.36.0, found 1.35.0 \(field 'x'\)"),
         ("1.35.0", nw.List(nw.Float16()), r"Float16 needs polars>=1.36.0"),
         ("1.35.0", nw.List(nw.Float16), r"Float16 needs polars>=1.36.0"),
+        ("1.35.0", nw.Array(nw.Float16(), 2), r"Float16 needs polars>=1.36.0"),
         ("1.35.0", nw.Struct({"a": nw.Float16}), r"Float16 needs polars>=1.36.0"),
         ("1.99.0", nw.Map(nw.String(), nw.Int64()), r"Map needs polars>=2.0.0, found 1.99.0 \(field 'x'\)"),
         ("1.99.0", nw.Struct({"a": nw.Map(nw.String(), nw.Int64())}), r"Map needs polars>=2.0.0"),
@@ -115,7 +116,9 @@ def test_to_polars_too_old_raises(
         schema.to_polars()
 
 
-@pytest.mark.skipif(POLARS_VERSION < POLARS_HAS_MAP, reason="the installed polars must support every dtype")
+@pytest.mark.skipif(
+    POLARS_MIN_VERSION_BY_DTYPE[nw.Map] > POLARS_VERSION, reason="the installed polars must support every dtype"
+)
 @pytest.mark.thread_unsafe(reason="patches polars.__version__")
 @pytest.mark.parametrize(
     ("polars_version", "dtype"),

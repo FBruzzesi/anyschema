@@ -303,7 +303,9 @@ print(schema.to_arrow())
 ```
 
 Local `$ref`s (including a root `$ref`), `allOf`, nested objects, arrays, enums and integer bounds are supported, so
-`exclusiveMinimum: 0` turns `age` into an unsigned integer. A field is nullable only when its own schema allows `null`
+`exclusiveMinimum: 0` turns `age` into an unsigned integer. An object without `properties`
+becomes a `Map` with `String` keys when it has `additionalProperties` or `patternProperties`, and an empty `Struct`
+otherwise. A field is nullable only when its own schema allows `null`
 (a `null` in `items` makes only the elements nullable), and the `required` keyword is ignored. `anyschema` metadata
 applies when it is set on the property itself: inside a `$defs` entry it is ignored, as for a nested model. A recursive
 `$ref` raises `UnsupportedDTypeError`, as a self-referencing model does (see
@@ -328,13 +330,15 @@ applies when it is set on the property itself: inside a `$defs` entry it is igno
     | nested `RootModel[T]` | `Struct` with a `root` field | dtype of `T` |
     | `NamedTuple` with one item type | `List(Object)` | `Array` |
     | `dict[K, V]` with non-string `K` | `Map(K, V)` | `Map(String, V)` |
-    | bare `dict` | `Struct({})` | `Map(String, Object)` |
+    | bare `dict` | `Struct({})` | `Map(String, Object)` (`Struct({})` with Pydantic < 2.11) |
+    | `dict[str, Any]` with Pydantic < 2.11 | `Map(String, Object)` | `Struct({})` |
 
     Raises on one side only:
 
     - `ByteSize` and a `NamedTuple` with mixed item types raise from the JSON Schema.
     - `float | str` (read as `Decimal`), `Literal[1, 2.5]` (`Float64`, as JSON does not tell `1` from `1.0`) and
         `set[T]` (`List`) raise from the model.
+    - `dict` keys that are nullable or `Any` raise from the model and become `String` from the JSON Schema.
     - `AwareDatetime` raises from the model and becomes a `Datetime` without time zone from the JSON Schema. Set
         `time_zone` through `json_schema_extra={"anyschema": {...}}` to keep it.
 
@@ -561,6 +565,7 @@ value type, so it gives an empty `Struct`. `Any` (and `object`) gives `Object`.
 
 * Map keys cannot be null or `Object`: `dict[str | None, int]` and `dict[Any, int]` raise `UnsupportedDTypeError`.
     Values can: `dict[str, int | None]` gives `Map(String, Int64)`, and the field itself stays non-nullable.
+* Keys and values must be supported types themselves: `dict[str, int | str]` raises, as `list[int | str]` does.
 * Constraints on a mapping field describe the mapping, not its items. To constrain keys or values, annotate `K` or `V`.
 
 ```python exec="true" source="above" result="python" session="mappings"

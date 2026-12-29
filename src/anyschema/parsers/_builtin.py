@@ -44,10 +44,10 @@ class PyTypeStep(ParserStep):
         (`Literal[1, 2]` gives `UInt8`), other values the dtype of their type. `Flag` enums give `Int64`.
     - `UUID`, `pathlib` paths and `ipaddress` types, as String
     - generics: `list[T]`, `Sequence[T]`, `Iterable[T]`, `tuple[T, ...]`
-    - typed mappings: `dict[K, V]`, `Mapping[K, V]`, `MutableMapping[K, V]`, `OrderedDict[K, V]`,
-        `defaultdict[K, V]` give `Map(K, V)`, `Counter[K]` gives `Map(K, Int64)`. Keys cannot be nullable or Object.
-        Key and value are parsed without the field constraints: annotate `K` and `V` to constrain them.
-    - bare mappings (`dict`, `Mapping`, ...) give an empty Struct
+    - typed mappings (`dict[K, V]`, `Mapping[K, V]`, `MutableMapping[K, V]`, `OrderedDict[K, V]`,
+        `defaultdict[K, V]`, `Counter[K]`), as `Map`. Keys cannot be nullable or Object. Field constraints do not apply
+        to the items: annotate `K` and `V` instead.
+    - bare mappings (`dict`, `Mapping`, ...), as an empty Struct
     - typed dictionaries (`TypedDict`) and dataclasses
     """
 
@@ -116,7 +116,7 @@ class PyTypeStep(ParserStep):
                 return parse_struct(self.pipeline, typed_dict_adapter(input_type))
             if is_dataclass(input_type):
                 return parse_struct(self.pipeline, dataclass_adapter(input_type))
-            if issubclass(input_type, Mapping):  # Bare mapping: no key or value type
+            if issubclass(input_type, Mapping):
                 return nw.Struct([])
             # TODO(FBruzzesi): https://github.com/FBruzzesi/anyschema/issues/56
             if issubclass(input_type, (set, frozenset)):
@@ -129,7 +129,7 @@ class PyTypeStep(ParserStep):
     def _parse_generic(
         self, input_type: FieldType, origin: Any, constraints: FieldConstraints, metadata: FieldMetadata
     ) -> DType | None:
-        """Parse generic types like `list[int]`, `dict[str, int]` (as `Map`) and `Literal[...]`.
+        """Parse generic types like `list[int]`, `dict[str, int]` and `Literal[...]`.
 
         Arguments:
             input_type: The generic type to parse.
@@ -146,15 +146,7 @@ class PyTypeStep(ParserStep):
             return parse_enum_values(self.pipeline, values, input_type, constraints, metadata)
 
         if origin in _MAPPING_ORIGINS:
-            if not (args := get_args(input_type)):  # Bare `typing.Dict`, `typing.Mapping`, ...
-                return nw.Struct([])
-            if origin is Counter:  # `Counter[K]` values are counts
-                args = (*args, int)
-            if len(args) != 2:  # noqa: PLR2004
-                msg = f"Mapping needs one key and one value type: {input_type}"
-                raise UnsupportedDTypeError(msg)
-            key_type, value_type = args
-            return self._parse_mapping(input_type, key_type, value_type, metadata)
+            return self._parse_mapping(input_type, origin, metadata)
 
         if origin not in {list, Sequence, Iterable, tuple}:
             return None
@@ -172,14 +164,20 @@ class PyTypeStep(ParserStep):
 
         return nw.List(inner_dtype)
 
-    def _parse_mapping(
-        self, input_type: FieldType, key_type: FieldType, value_type: FieldType, metadata: FieldMetadata
-    ) -> DType:
-        """Parse a typed mapping into a `Map`, without the field constraints.
+    def _parse_mapping(self, input_type: FieldType, origin: Any, metadata: FieldMetadata) -> DType:
+        """Parse a typed mapping into a `Map`, and a bare one (`typing.Dict`) into an empty `Struct`.
 
         Raises:
-            UnsupportedDTypeError: If the key is nullable or parses to `Object`.
+            UnsupportedDTypeError: If the key is nullable or parses to `Object`, or there are not two type arguments.
         """
+        if not (args := get_args(input_type)):
+            return nw.Struct([])
+        if origin is Counter:
+            args = (*args, int)
+        if len(args) != 2:  # noqa: PLR2004
+            msg = f"Mapping needs one key and one value type: {input_type}"
+            raise UnsupportedDTypeError(msg)
+        key_type, value_type = args
         # shortcut: no forward-ref resolver, so a string key such as `"str | None"` passes. Add one if users hit it.
         if field_contains_none(key_type):
             msg = f"Map keys cannot be null: {input_type}"

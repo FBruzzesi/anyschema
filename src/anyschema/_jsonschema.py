@@ -22,12 +22,21 @@ __all__ = (
     "extract_field_metadata",
     "is_null_only",
     "is_subschema_mapping",
+    "map_value_schemas",
     "merge_all_of",
     "union_branches",
 )
 
-_SUBSCHEMA_KEYWORDS: Final = frozenset({"items", "prefixItems", "additionalProperties", "anyOf", "oneOf", "allOf"})
-"""Keywords besides `properties` whose subschemas are inlined.
+_SUBSCHEMAS_BY_NAME_KEYWORDS: Final = frozenset({"properties", "patternProperties"})
+"""Keywords that hold a mapping of subschemas, unlike the ones that hold a subschema or a list of them."""
+
+_MAP_KEYWORDS: Final = frozenset({"additionalProperties", "patternProperties"})
+"""Keywords that hold the value schemas of a mapping. They are ignored next to `properties`."""
+
+_SUBSCHEMA_KEYWORDS: Final = (
+    frozenset({"items", "prefixItems", "anyOf", "oneOf", "allOf"}) | _SUBSCHEMAS_BY_NAME_KEYWORDS | _MAP_KEYWORDS
+)
+"""Keywords whose subschemas are inlined.
 
 `default`, `examples`, `const` and `enum` are left out: they hold instance data, where a `"$ref"` key is not a
 reference.
@@ -95,9 +104,13 @@ class RefInliner:
             if ref not in self._inlined_definitions:
                 self._inlined_definitions[ref] = self._inline_schema(self._definition(ref))
             return _merge_keywords(self._inlined_definitions[ref], self._inline_schema(_without(schema, {"$ref"})))
-        inlined_keywords = {keyword: self.inline(schema[keyword]) for keyword in _subschema_keywords(schema)}
-        if is_subschema_mapping(properties := schema.get("properties")):
-            inlined_keywords["properties"] = {name: self.inline(subschema) for name, subschema in properties.items()}
+        inlined_keywords: dict[str, object] = {}
+        for keyword in _converted_keywords(schema):
+            value = schema[keyword]
+            if keyword in _SUBSCHEMAS_BY_NAME_KEYWORDS and is_subschema_mapping(value):
+                inlined_keywords[keyword] = {name: self.inline(subschema) for name, subschema in value.items()}
+            else:
+                inlined_keywords[keyword] = self.inline(value)
         return {**schema, **inlined_keywords}
 
     def _is_recursive(self, ref: str) -> bool:
@@ -115,11 +128,19 @@ class RefInliner:
         return False
 
 
-def _subschema_keywords(schema: JsonSchema) -> frozenset[str]:
-    """Return the keywords of `schema` whose subschemas are converted, besides `properties`."""
+def _converted_keywords(schema: JsonSchema) -> frozenset[str]:
+    """Return the keywords of `schema` whose subschemas affect its dtype: a recursive `$ref` in others is harmless."""
     keywords = _SUBSCHEMA_KEYWORDS & schema.keys()
-    # `additionalProperties` is not converted next to `properties`, so a recursive `$ref` in it must not count.
-    return keywords - {"additionalProperties"} if "properties" in schema else keywords
+    return keywords - _MAP_KEYWORDS if "properties" in schema else keywords
+
+
+def map_value_schemas(schema: JsonSchema) -> list[object]:
+    """Return the value schemas of a mapping, such as `dict[str, T]`. Empty for an object with `properties`."""
+    if "properties" in schema:
+        return []
+    # Pydantic emits `patternProperties` when the key type has a `pattern`, `additionalProperties` otherwise.
+    value_schemas = [*schema.get("patternProperties", {}).values(), schema.get("additionalProperties", False)]
+    return [{} if value_schema is True else value_schema for value_schema in value_schemas if value_schema is not False]
 
 
 def _iter_refs(value: object) -> Iterator[str]:
@@ -130,10 +151,11 @@ def _iter_refs(value: object) -> Iterator[str]:
     elif is_subschema_mapping(value):
         if isinstance(ref := value.get("$ref"), str):
             yield ref
-        if is_subschema_mapping(properties := value.get("properties")):
-            yield from _iter_refs(list(properties.values()))
-        for keyword in _subschema_keywords(value):
-            yield from _iter_refs(value[keyword])
+        for keyword in _converted_keywords(value):
+            subschemas = value[keyword]
+            if keyword in _SUBSCHEMAS_BY_NAME_KEYWORDS and is_subschema_mapping(subschemas):
+                subschemas = list(subschemas.values())
+            yield from _iter_refs(subschemas)
 
 
 def _without(schema: JsonSchema, keywords: Collection[str]) -> JsonSchema:

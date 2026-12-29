@@ -209,6 +209,7 @@ class _RoundTripModel(BaseModel):
     stock: dict[str, PositiveInt]
     maybe_stock: dict[str, int | None] | None
     address_by_name: dict[str, _RoundTripAddress]
+    address_by_code: dict[Annotated[str, Field(pattern="^a")], _RoundTripAddress]
 
 
 class _RoundTripLink(BaseModel):
@@ -375,6 +376,11 @@ class _RecursiveDictNode(BaseModel):
 def test_recursive_json_schema_is_rejected(spec: dict[str, object]) -> None:
     with pytest.raises(UnsupportedDTypeError, match="Recursive JSON Schema reference"):
         AnySchema(spec=spec)
+
+
+def test_recursive_dict_model_is_rejected() -> None:
+    with pytest.raises(UnsupportedDTypeError, match="Recursive type"):
+        AnySchema(spec=_RecursiveDictNode)
 
 
 def test_dtype_override_skips_conflicting_all_of() -> None:

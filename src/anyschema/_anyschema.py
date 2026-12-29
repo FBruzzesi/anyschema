@@ -3,7 +3,7 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from operator import attrgetter
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, TypeVar, cast, overload
+from typing import TYPE_CHECKING, Any, Final, Literal, TypeAlias, TypeGuard, TypeVar, cast, overload
 
 import narwhals as nw
 from narwhals.schema import Schema
@@ -43,6 +43,7 @@ if TYPE_CHECKING:
     from narwhals.typing import DTypeBackend, IntoDType
     from pyspark.sql.types import StructType as PySparkStructType
 
+    from anyschema._dependencies import Version as VersionTuple
     from anyschema.typing import Adapter, IntoParserPipeline, Spec
 
     T = TypeVar("T")
@@ -109,29 +110,53 @@ def _iter_dtypes(dtype: IntoDType) -> Iterator[IntoDType]:
         yield from _iter_dtypes(dtype.value)
 
 
-POLARS_HAS_INT_128: Final[tuple[int, ...]] = (1, 18, 0)
-"""https://github.com/pola-rs/polars/pull/20232"""
-
-POLARS_HAS_UINT_128: Final[tuple[int, ...]] = (1, 34, 0)
-"""https://github.com/pola-rs/polars/pull/24346"""
-
-POLARS_HAS_FLOAT_16: Final[tuple[int, ...]] = (1, 36, 0)
-"""https://github.com/pola-rs/polars/pull/25185"""
-
-POLARS_HAS_MAP: Final[tuple[int, ...]] = (2, 0, 0)
-"""https://github.com/pola-rs/polars/pull/28984"""
-
 # Below these versions narwhals gives `pl.Unknown` for the dtype (or raises its own error for `Map`).
-_POLARS_MIN_VERSION_BY_DTYPE: Final[Mapping[type[DType], tuple[int, ...]]] = {
-    nw.Int128: POLARS_HAS_INT_128,
-    nw.UInt128: POLARS_HAS_UINT_128,
-    nw.Float16: POLARS_HAS_FLOAT_16,
-    nw.Map: POLARS_HAS_MAP,
+POLARS_MIN_VERSION_BY_DTYPE: Final[Mapping[type[DType], VersionTuple]] = {
+    nw.Int128: (1, 18, 0),  # https://github.com/pola-rs/polars/pull/20232
+    nw.UInt128: (1, 34, 0),  # https://github.com/pola-rs/polars/pull/24346
+    nw.Float16: (1, 36, 0),  # https://github.com/pola-rs/polars/pull/25185
+    nw.Map: (2, 0, 0),  # https://github.com/pola-rs/polars/pull/28984
 }
 
 
-def _is_tz_aware_datetime(dtype: IntoDType) -> bool:
+# `TypeGuard`, not `TypeIs`: a naive `Datetime` returns False.
+def _is_tz_aware_datetime(dtype: IntoDType) -> TypeGuard[nw.Datetime]:
     return isinstance(dtype, nw.Datetime) and dtype.time_zone is not None
+
+
+def _to_duckdb_type(dtype: IntoDType) -> DuckDBPyType:
+    """Convert a dtype, and every dtype nested in it, to a DuckDB type.
+
+    Not left to narwhals: it needs a live relation to resolve tz-aware datetimes, quotes enum categories with repr, and
+    reverses the shape of multi-dimensional arrays.
+
+    Raises:
+        UnsupportedDTypeError: If the dtype has no DuckDB equivalent.
+    """
+    import duckdb
+    from narwhals._duckdb.utils import narwhals_to_native_dtype
+    from narwhals.utils import Version
+
+    if _is_tz_aware_datetime(dtype):
+        if dtype.time_unit != "us":
+            msg = f"DuckDB supports only microsecond precision for timezone-aware datetimes, found {dtype}"
+            raise UnsupportedDTypeError(msg)
+        return duckdb.sqltype("TIMESTAMPTZ")
+    if isinstance(dtype, nw.Enum):
+        categories = ", ".join("'{}'".format(category.replace("'", "''")) for category in dtype.categories)
+        return duckdb.sqltype(f"ENUM({categories})")
+    if isinstance(dtype, nw.List):
+        return duckdb.list_type(_to_duckdb_type(dtype.inner))
+    if isinstance(dtype, nw.Array):
+        return duckdb.array_type(_to_duckdb_type(dtype.inner), dtype.size)
+    if isinstance(dtype, nw.Struct):
+        return duckdb.struct_type({field.name: _to_duckdb_type(field.dtype) for field in dtype.fields})
+    if isinstance(dtype, nw.Map):
+        return duckdb.map_type(_to_duckdb_type(dtype.key), _to_duckdb_type(dtype.value))
+    if issubclass(dtype.base_type(), (nw.Categorical, nw.Float16, nw.Object, nw.Unknown)):
+        msg = f"{dtype} has no DuckDB equivalent"
+        raise UnsupportedDTypeError(msg)
+    return narwhals_to_native_dtype(dtype, version=Version.MAIN, deferred_time_zone=None)  # type: ignore[arg-type]
 
 
 @dataclass(frozen=True, slots=True, kw_only=True)
@@ -660,6 +685,9 @@ class AnySchema:
     ) -> dict[str, str | pd.ArrowDtype | type]:
         """Converts input model into mapping of {field_name: pandas_dtype}.
 
+        A top-level `Enum` becomes a pandas `CategoricalDtype`. A nested one becomes a dictionary-encoded string, which
+        does not keep the categories.
+
         Arguments:
             dtype_backend: which kind of data type backend to use.
 
@@ -681,7 +709,7 @@ class AnySchema:
             >>> schema.to_pandas(dtype_backend=("pyarrow", "numpy_nullable", "pyarrow", None))
             {'id': 'Int64[pyarrow]', 'username': 'string', 'email': string[pyarrow], 'is_active': 'bool'}
         """
-        # NOTE: narwhals converts a top-level Enum to a pandas Categorical, but cannot convert a nested one.
+        # NOTE: narwhals cannot convert a nested Enum.
         nw_schema = Schema(
             {
                 name: dtype if isinstance(dtype, nw.Enum) else _enums_to_categorical(dtype)
@@ -719,20 +747,17 @@ class AnySchema:
         from narwhals.utils import parse_version
 
         polars_version = parse_version(pl.__version__)
-        if too_new := {
-            dtype_cls: min_version
-            for dtype_cls, min_version in _POLARS_MIN_VERSION_BY_DTYPE.items()
-            if polars_version < min_version
-        }:
-            for name, dtype in self._nw_schema.items():
-                for nested in _iter_dtypes(dtype):
-                    # `base_type()` also matches class-form children such as `nw.List(nw.Float16)`.
-                    if (min_version := too_new.get(nested.base_type())) is not None:
-                        msg = (
-                            f"{nested.base_type().__name__} needs polars>={'.'.join(map(str, min_version))}, "
-                            f"found {pl.__version__} (field '{name}')"
-                        )
-                        raise UnsupportedDTypeError(msg)
+        for name, dtype in self._nw_schema.items():
+            for nested_dtype in _iter_dtypes(dtype):
+                # `base_type()` also matches class-form children such as `nw.List(nw.Float16)`.
+                dtype_cls = nested_dtype.base_type()
+                min_version = POLARS_MIN_VERSION_BY_DTYPE.get(dtype_cls)
+                if min_version is not None and polars_version < min_version:
+                    msg = (
+                        f"{dtype_cls.__name__} needs polars>={'.'.join(map(str, min_version))}, "
+                        f"found {pl.__version__} (field '{name}')"
+                    )
+                    raise UnsupportedDTypeError(msg)
         return self._nw_schema.to_polars()
 
     def to_duckdb(self) -> dict[str, DuckDBPyType]:
@@ -764,38 +789,15 @@ class AnySchema:
             >>> {name: str(dtype) for name, dtype in schema.to_duckdb().items()}
             {'id': 'BIGINT', 'username': 'VARCHAR', 'tags': 'VARCHAR[]'}
         """
-        import duckdb
-        from narwhals._duckdb.utils import narwhals_to_native_dtype
-        from narwhals.utils import Version
 
-        version = Version.MAIN
-        dtypes = version.dtypes
+        def field_to_duckdb_type(field: AnyField) -> DuckDBPyType:
+            try:
+                return _to_duckdb_type(field.dtype)
+            except UnsupportedDTypeError as exc:
+                msg = f"{exc} (field '{field.name}')"
+                raise UnsupportedDTypeError(msg) from exc
 
-        # Nested dtypes are converted here, not by narwhals: narwhals needs a live relation to resolve tz-aware
-        # datetimes, quotes enum categories with repr, and reverses the shape of multi-dimensional arrays.
-        def to_duckdb_type(dtype: IntoDType) -> DuckDBPyType:
-            if isinstance(dtype, dtypes.Datetime) and dtype.time_zone is not None:
-                if dtype.time_unit != "us":
-                    msg = f"DuckDB supports only microsecond precision for timezone-aware datetimes, found {dtype}"
-                    raise UnsupportedDTypeError(msg)
-                return duckdb.sqltype("TIMESTAMPTZ")
-            if isinstance(dtype, dtypes.Enum):
-                categories = ", ".join("'{}'".format(category.replace("'", "''")) for category in dtype.categories)
-                return duckdb.sqltype(f"ENUM({categories})")
-            if isinstance(dtype, dtypes.List):
-                return duckdb.list_type(to_duckdb_type(dtype.inner))
-            if isinstance(dtype, dtypes.Array):
-                return duckdb.array_type(to_duckdb_type(dtype.inner), dtype.size)
-            if isinstance(dtype, dtypes.Struct):
-                return duckdb.struct_type({field.name: to_duckdb_type(field.dtype) for field in dtype.fields})
-            if isinstance(dtype, dtypes.Map):
-                return duckdb.map_type(to_duckdb_type(dtype.key), to_duckdb_type(dtype.value))
-            if issubclass(dtype.base_type(), (dtypes.Categorical, dtypes.Float16, dtypes.Object, dtypes.Unknown)):
-                msg = f"{dtype} has no DuckDB equivalent"
-                raise UnsupportedDTypeError(msg)
-            return narwhals_to_native_dtype(dtype, version=version, deferred_time_zone=None)  # type: ignore[arg-type]
-
-        return {field.name: to_duckdb_type(field.dtype) for field in self._fields.values()}
+        return {field.name: field_to_duckdb_type(field) for field in self._fields.values()}
 
     def to_ibis(self) -> IbisSchema:
         """Converts input model into ibis [Schema](https://ibis-project.org/reference/schemas#ibis.expr.schema.Schema).
@@ -834,7 +836,7 @@ class AnySchema:
 
         version = Version.MAIN
 
-        def to_ibis_type(field: AnyField) -> IbisDataType:
+        def field_to_ibis_type(field: AnyField) -> IbisDataType:
             try:
                 ibis_type = narwhals_to_native_dtype(field.dtype, version=version)
             # narwhals raises NotImplementedError for Int128/UInt128/Categorical/Enum, AssertionError for Object/Unknown
@@ -843,7 +845,7 @@ class AnySchema:
                 raise UnsupportedDTypeError(msg) from exc
             return ibis_type.copy(nullable=field.nullable)
 
-        return ibis.schema({field.name: to_ibis_type(field) for field in self._fields.values()})
+        return ibis.schema({field.name: field_to_ibis_type(field) for field in self._fields.values()})
 
     def to_pyspark(self) -> PySparkStructType:
         """Converts input model into pyspark [StructType](https://spark.apache.org/docs/latest/api/python/reference/pyspark.sql/api/pyspark.sql.types.StructType.html).
@@ -875,18 +877,19 @@ class AnySchema:
 
         # NOTE: narwhals reads the session only for timezone-aware datetimes, and starting one can boot a JVM.
         needs_session = any(
-            _is_tz_aware_datetime(nested) for field in self._fields.values() for nested in _iter_dtypes(field.dtype)
+            _is_tz_aware_datetime(nested_dtype)
+            for field in self._fields.values()
+            for nested_dtype in _iter_dtypes(field.dtype)
         )
         session = SparkSession.builder.getOrCreate() if needs_session else None
         version = Version.MAIN
 
-        def to_spark_type(field: AnyField) -> types.DataType:
+        def field_to_spark_type(field: AnyField) -> types.DataType:
             try:
                 spark_type: types.DataType = narwhals_to_native_dtype(
                     field.dtype, version=version, spark_types=types, session=session
                 )
-            # narwhals raises AssertionError for Object/Unknown, ValueError for a Datetime unit or time zone Spark
-            # cannot hold, and UnsupportedDTypeError for the rest.
+            # narwhals raises AssertionError for Object/Unknown and ValueError for a Datetime unit or time zone.
             except (NarwhalsUnsupportedDTypeError, AssertionError, ValueError) as exc:
                 msg = f"{field.dtype} has no PySpark equivalent (field '{field.name}'): {exc}"
                 raise UnsupportedDTypeError(msg) from exc
@@ -896,7 +899,7 @@ class AnySchema:
             fields=[
                 types.StructField(
                     name=field.name,
-                    dataType=to_spark_type(field),
+                    dataType=field_to_spark_type(field),
                     nullable=field.nullable,
                     metadata=dict(field.metadata),
                 )

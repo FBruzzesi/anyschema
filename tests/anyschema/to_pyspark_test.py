@@ -168,11 +168,13 @@ def test_to_pyspark_map() -> None:
 
 
 def test_to_pyspark_time_zone_in_map(pyspark_session: SparkSession) -> None:  # noqa: ARG001
-    spec = Schema({"m": nw.Map(nw.String(), nw.Datetime("us", time_zone="UTC"))})
+    utc = nw.Datetime("us", time_zone="UTC")
 
-    spark_schema = AnySchema(spec=spec).to_pyspark()
+    value_schema = AnySchema(spec=Schema({"m": nw.Map(nw.String(), utc)})).to_pyspark()
+    key_schema = AnySchema(spec=Schema({"m": nw.Map(utc, nw.String())})).to_pyspark()
 
-    assert spark_schema["m"].dataType == types.MapType(types.StringType(), types.TimestampType())
+    assert value_schema["m"].dataType == types.MapType(types.StringType(), types.TimestampType())
+    assert key_schema["m"].dataType == types.MapType(types.TimestampType(), types.StringType())
 
 
 @pytest.mark.parametrize(

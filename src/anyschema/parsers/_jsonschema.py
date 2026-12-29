@@ -12,6 +12,7 @@ from anyschema._jsonschema import (
     extract_field_metadata,
     is_null_only,
     is_subschema_mapping,
+    map_value_schemas,
     union_branches,
 )
 from anyschema._utils import INT64_MIN, UINT64_MAX, int_dtype_from_bounds
@@ -49,8 +50,8 @@ class JsonSchemaStep(ParserStep):
     """Parser for [JSON Schema](https://json-schema.org/) subschemas, as yielded by
     [`jsonschema_adapter`][anyschema.adapters.jsonschema_adapter].
 
-    - `object` becomes a `Struct` of its `properties`. Without them, `additionalProperties` gives a `Map` with
-        `String` keys, as Pydantic emits for `dict[str, T]`.
+    - `object` becomes a `Struct` of its `properties`. Without them, `additionalProperties` and `patternProperties`
+        give a `Map` with `String` keys, as Pydantic emits for `dict[str, T]`. Values of mixed types raise.
     - `array` becomes a `List` of its `items`, or an `Array` when all `prefixItems` (or a draft-07 `items` list) have
         the same dtype, as Pydantic emits for `tuple[int, int]`. A tuple with a schema for additional items raises.
     - `integer` becomes the smallest integer dtype that fits its bounds, or `Int64` without bounds.
@@ -113,7 +114,7 @@ class JsonSchemaStep(ParserStep):
         if json_type == "null":
             return nw.Object()
         if json_type == "object":
-            return self._parse_object(schema, constraints, metadata)
+            return self._parse_object(schema, metadata)
         if json_type == "array":
             return self._parse_array(schema, constraints, metadata)
         if json_type == "integer" and (bounds := _integer_bounds(schema)) is not None:
@@ -159,11 +160,14 @@ class JsonSchemaStep(ParserStep):
             non_null_values = [float(value) for value in non_null_values]
         return parse_enum_values(self.pipeline, non_null_values, schema, constraints, metadata)
 
-    def _parse_object(self, schema: JsonSchema, constraints: FieldConstraints, metadata: FieldMetadata) -> DType:
-        value_schema = schema.get("additionalProperties", False)
-        if "properties" not in schema and value_schema is not False:
-            value_schema = {} if value_schema is True else value_schema
-            return nw.Map(nw.String(), self.pipeline.parse(value_schema, constraints, metadata))
+    def _parse_object(self, schema: JsonSchema, metadata: FieldMetadata) -> DType:
+        if value_schemas := map_value_schemas(schema):
+            # No constraints: as in `PyTypeStep`, the field ones describe the mapping, not its values.
+            value_dtypes = [self.pipeline.parse(value_schema, (), metadata) for value_schema in value_schemas]
+            if any(dtype != value_dtypes[0] for dtype in value_dtypes):
+                msg = f"Mapping with mixed value types is not supported: {schema!r}"
+                raise UnsupportedDTypeError(msg)
+            return nw.Map(nw.String(), value_dtypes[0])
         return parse_struct(
             self.pipeline,
             (

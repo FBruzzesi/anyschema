@@ -33,7 +33,7 @@ def repo(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path:
     git(tmp_path, "init", "-b", "main", "repo")
     repo = tmp_path / "repo"
     (repo / "pyproject.toml").write_text(PYPROJECT)
-    (repo / "uv.lock").write_text('version = 1\nrequires-python = ">=3.10"\n')
+    (repo / ".gitignore").write_text("*.lock\n")
     git(repo, "add", ".")
     git(repo, "commit", "-m", "init")
     git(repo, "remote", "add", "upstream", "../upstream.git")
@@ -56,7 +56,7 @@ def test_bump_version_releases_upstream_main_only(repo: Path) -> None:
     released = git(upstream, "rev-parse", "v0.2.0^{commit}")
     assert git(upstream, "rev-parse", "stable", "bump-version", "v0.2.0^{commit}^") == f"{released}\n{released}\n{main}"
     assert 'version = "0.2.0"' in git(upstream, "show", "v0.2.0:pyproject.toml")
-    assert 'version = "0.2.0"' in git(upstream, "show", "v0.2.0:uv.lock")
+    assert git(upstream, "diff", "--name-only", main, released) == "pyproject.toml"
 
 
 def test_bump_version_dry_run_changes_nothing(repo: Path) -> None:

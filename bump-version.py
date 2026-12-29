@@ -42,7 +42,7 @@ def release(how: str, *, dry_run: bool) -> None:
     run("git", "fetch", REMOTE, "--tags", "--prune", dry_run=dry_run)
     run("git", "checkout", "--no-track", "-B", RELEASE_BRANCH, f"{REMOTE}/main", dry_run=dry_run)
 
-    # Also refreshes `uv.lock`. A dry run previews the bump of the version currently checked out.
+    # A dry run previews the bump of the version currently checked out.
     preview = ["--dry-run"] if dry_run else []
     version = run("uv", "version", "--bump", how, "--short", "--no-sync", *preview)
     if not version:
@@ -50,7 +50,7 @@ def release(how: str, *, dry_run: bool) -> None:
         raise RuntimeError(msg)
     tag = f"v{version}"
 
-    run("git", "add", "pyproject.toml", "uv.lock", dry_run=dry_run)
+    run("git", "add", "pyproject.toml", dry_run=dry_run)
     run("git", "commit", "-m", f"release: Bump version to {version}", dry_run=dry_run)
     run("git", "tag", "-a", tag, "-m", tag, dry_run=dry_run)
     # Atomic: the tag must not be published if either branch is rejected.

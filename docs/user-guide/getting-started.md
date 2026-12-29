@@ -201,7 +201,8 @@ print(schema.to_arrow())
     ```
 
 SQLAlchemy support covers numeric types, strings, dates, intervals, binary data, JSON, UUIDs, `Enum`, `ARRAY`, and
-the PostgreSQL types `INTERVAL`, `INET`, `CIDR` and `MACADDR`. Three mappings to know:
+the PostgreSQL types `INTERVAL`, `INET`, `CIDR`, `MACADDR` and `HSTORE` (as `Map(String, String)`). Three mappings to
+know:
 
 * `ARRAY(..., dimensions=N)` becomes `N` nested `List`s (`dimensions` is the nesting depth, not a length).
 * `Enum` uses the labels SQLAlchemy stores: member names by default, or member values with `values_callable`.
@@ -302,10 +303,12 @@ print(schema.to_arrow())
 ```
 
 Local `$ref`s (including a root `$ref`), `allOf`, nested objects, arrays, enums and integer bounds are supported, so
-`exclusiveMinimum: 0` turns `age` into an unsigned integer. A field is nullable only when its own schema allows `null`
-(a `null` in `items` makes only the elements nullable), and the `required` keyword is ignored. `anyschema` metadata
-applies when it is set on the property itself: inside a `$defs` entry it is ignored, as for a nested model. A recursive
-`$ref` raises `UnsupportedDTypeError`, as a self-referencing model does (see
+`exclusiveMinimum: 0` turns `age` into an unsigned integer. An object without `properties` becomes a `Map` when
+it has `additionalProperties` or `patternProperties`, and an empty `Struct` otherwise. `Map` keys are `String`, or the
+dtype that `propertyNames` describes. A field is nullable
+only when its own schema allows `null` (a `null` in `items` makes only the elements nullable), and the `required`
+keyword is ignored. `anyschema` metadata applies when it is set on the property itself: inside a `$defs` entry it is
+ignored, as for a nested model. A recursive `$ref` raises `UnsupportedDTypeError`, as a self-referencing model does (see
 [Recursive definitions](#recursive-definitions)). To start from a raw JSON document, decode it with `json.loads` first.
 
 !!! note "Differences from the original Pydantic model"
@@ -326,12 +329,17 @@ applies when it is set on the property itself: inside a `$defs` entry it is igno
     | `Literal[Color.RED]` | `Enum` of all `Color` values | `Enum` of `"red"` |
     | nested `RootModel[T]` | `Struct` with a `root` field | dtype of `T` |
     | `NamedTuple` with one item type | `List(Object)` | `Array` |
+    | `dict[K, V]` with `int`, `float`, `bool`, `Decimal`, `tuple` or `Literal[1]` keys | `Map(K, V)` | `Map(String, V)` |
+    | `dict[K, V]` with string `Literal`, `Enum`, date, time or `bytes` keys and Pydantic < 2.10.3 | `Map(K, V)` | `Map(String, V)` |
+    | bare `dict` | `Struct({})` | `Map(String, Object)` (`Struct({})` with Pydantic < 2.11) |
+    | `dict[str, Any]` with Pydantic < 2.11 | `Map(String, Object)` | `Struct({})` |
 
     Raises on one side only:
 
     - `ByteSize` and a `NamedTuple` with mixed item types raise from the JSON Schema.
-    - `float | str` (read as `Decimal`), `Literal[1, 2.5]` (`Float64`, as JSON does not tell `1` from `1.0`), `Any`
-        (`Object`) and `set[T]` (`List`) raise from the model.
+    - `float | str` (read as `Decimal`), `Literal[1, 2.5]` (`Float64`, as JSON does not tell `1` from `1.0`) and
+        `set[T]` (`List`) raise from the model.
+    - `dict` keys that are nullable or `Any` raise from the model and become `String` from the JSON Schema.
     - `AwareDatetime` raises from the model and becomes a `Datetime` without time zone from the JSON Schema. Set
         `time_zone` through `json_schema_extra={"anyschema": {...}}` to keep it.
 
@@ -549,6 +557,40 @@ You can use nested structures with Pydantic models, TypedDict, dataclasses, or a
 
 As you can see, a field (`addresses`) that contains a nested structure is correctly represented as a nested struct in
 the schema.
+
+## Mappings and `Any`
+
+Typed mappings become a `Map` dtype: `dict[K, V]`, `Mapping[K, V]`, `MutableMapping[K, V]`, `OrderedDict[K, V]` and
+`defaultdict[K, V]` give `Map(K, V)`, and `Counter[K]` gives `Map(K, Int64)`. A bare `dict` or `Mapping` has no key or
+value type, so it gives an empty `Struct`. `Any` (and `object`) gives `Object`.
+
+* Map keys cannot be null or `Object`: `dict[str | None, int]` and `dict[Any, int]` raise `UnsupportedDTypeError`.
+    Values can: `dict[str, int | None]` gives `Map(String, Int64)`, and the field itself stays non-nullable.
+* Keys and values must be supported types themselves: `dict[str, int | str]` raises, as `list[int | str]` does.
+* Constraints on a mapping field describe the mapping, not its items. To constrain keys or values, annotate `K` or `V`.
+
+```python exec="true" source="above" result="python" session="mappings"
+from typing import Annotated, Any
+
+from anyschema import AnySchema
+from annotated_types import Ge
+from pydantic import BaseModel
+
+
+class Inventory(BaseModel):
+    stock: dict[str, Annotated[int, Ge(0)]]
+    attributes: dict[str, Any]
+    extra: dict
+
+
+print(AnySchema(spec=Inventory).to_polars())
+```
+
+Not every backend supports every dtype: polars needs version 1.18 for `Int128`, 1.34 for `UInt128`, 1.36 for
+`Float16` and 2.0 for `Map`, and DuckDB and PySpark have no `Float16`. These raise `UnsupportedDTypeError`.
+`Object` (from `Any`) works in polars at any depth and in pandas only at the top level. DuckDB, Ibis and PySpark raise
+`UnsupportedDTypeError` for it. PyArrow, and pandas for a nested `Object` such as `dict[str, Any]`, raise
+`NotImplementedError`. PyArrow and pandas raise `UnsupportedDTypeError` for `Int128`, `UInt128` and `Unknown`.
 
 ## Working with (Integer) Constraints
 
@@ -779,7 +821,8 @@ print(pd_schema)
     DuckDB stores the time zone on the connection, not on the type. Every timezone-aware datetime becomes
     `TIMESTAMPTZ`, whatever its time zone, and only microsecond precision is supported.
 
-Categorical, Object and Unknown dtypes have no DuckDB equivalent and raise `UnsupportedDTypeError`.
+Categorical, Float16, Object and Unknown dtypes have no DuckDB equivalent and raise `UnsupportedDTypeError`, also
+when nested inside a List, Array, Struct or Map.
 
 ```python exec="true" source="above" result="python" session="duckdb-format"
 from datetime import datetime
@@ -814,7 +857,7 @@ print(con.sql("DESCRIBE events"))
     schemas cannot store it.
 
 Int128, UInt128, Categorical, Enum, Object and Unknown dtypes have no Ibis equivalent and raise
-`UnsupportedDTypeError`, also when nested inside a List, Array or Struct.
+`UnsupportedDTypeError`, also when nested inside a List, Array, Struct or Map.
 
 ```python exec="true" source="above" result="python" session="ibis-format"
 from datetime import datetime

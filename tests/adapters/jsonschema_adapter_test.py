@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 
@@ -115,9 +116,29 @@ def test_jsonschema_adapter_keeps_ref_in_instance_data(keyword: str, value: obje
     assert next(jsonschema_adapter(json_object_schema({"x": prop})))[1] == prop
 
 
-def test_jsonschema_adapter_does_not_follow_additional_properties() -> None:
-    # `dict[str, Node]` in a self-referencing model: `additionalProperties` is not converted, so it is not inlined.
-    node = json_object_schema({}, additionalProperties={"$ref": "#/$defs/Node"})
+def test_jsonschema_adapter_inlines_map_keys_and_values() -> None:
+    ref, code = {"$ref": "#/$defs/Address"}, {"enum": ["a", "b"]}
+    addresses = {"type": "object", "additionalProperties": ref, "patternProperties": {"^a": ref}}
+    spec = json_object_schema(
+        {"addresses": {**addresses, "propertyNames": {"$ref": "#/$defs/Code"}}},
+        **{"$defs": {"Address": _ADDRESS, "Code": code}},
+    )
+    expected = {
+        "type": "object",
+        "additionalProperties": _ADDRESS,
+        "patternProperties": {"^a": _ADDRESS},
+        "propertyNames": code,
+    }
+    assert next(jsonschema_adapter(spec))[1] == expected
+
+
+@pytest.mark.parametrize(
+    "extras",
+    [{"additionalProperties": {"$ref": "#/$defs/Node"}}, {"patternProperties": {"^a": {"$ref": "#/$defs/Node"}}}],
+)
+def test_jsonschema_adapter_ignores_map_values_next_to_properties(extras: dict[str, Any]) -> None:
+    # `__pydantic_extra__: dict[str, Node]` in `Node`: extras are not converted, so `Node` is not recursive.
+    node = json_object_schema({}, **extras)
     spec = json_object_schema({"children": {"$ref": "#/$defs/Node"}}, **{"$defs": {"Node": node}})
     assert next(jsonschema_adapter(spec))[1] == node
 

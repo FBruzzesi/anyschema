@@ -4,9 +4,10 @@ from typing import TYPE_CHECKING, Any
 
 import narwhals as nw
 import pytest
+from annotated_types import Ge
 
 from anyschema.exceptions import UnsupportedDTypeError
-from anyschema.parsers import JsonSchemaStep, ParserPipeline, ParserStep, PyTypeStep
+from anyschema.parsers import JsonSchemaStep, ParserPipeline, ParserStep, PyTypeStep, make_pipeline
 from tests.conftest import json_object_schema
 
 if TYPE_CHECKING:
@@ -48,7 +49,37 @@ def pipeline() -> ParserPipeline:
         ({"type": "array", "items": {"type": "integer"}}, nw.List(nw.Int64())),
         ({"type": "array", "prefixItems": [{"type": "number"}] * 3}, nw.Array(nw.Float64(), shape=3)),
         ({"type": "object"}, nw.Struct([])),
-        ({"type": "object", "additionalProperties": {"type": "integer"}}, nw.Struct([])),
+        ({"type": "object", "additionalProperties": {"type": "integer"}}, nw.Map(nw.String(), nw.Int64())),
+        ({"type": "object", "additionalProperties": True}, nw.Map(nw.String(), nw.Object())),
+        (
+            {"type": "object", "additionalProperties": {"type": "integer"}, "propertyNames": {"enum": ["a", "b"]}},
+            nw.Map(nw.Enum(["a", "b"]), nw.Int64()),
+        ),
+        (
+            {"type": "object", "additionalProperties": {"type": "integer"}, "propertyNames": {"const": "a"}},
+            nw.Map(nw.Enum(["a"]), nw.Int64()),
+        ),
+        (
+            {"type": "object", "additionalProperties": {"type": "integer"}, "propertyNames": {"format": "date"}},
+            nw.Map(nw.Date(), nw.Int64()),
+        ),
+        (
+            {"type": "object", "additionalProperties": {"type": "integer"}, "propertyNames": {"maxLength": 3}},
+            nw.Map(nw.String(), nw.Int64()),
+        ),
+        ({"type": "object", "propertyNames": {"enum": ["a"]}}, nw.Struct([])),  # no value schema
+        ({"type": "object", "additionalProperties": False}, nw.Struct([])),
+        ({"type": "object", "additionalProperties": None, "patternProperties": []}, nw.Struct([])),  # malformed
+        (
+            {"allOf": [{"type": "object", "patternProperties": []}, {"patternProperties": []}]},
+            nw.Struct([]),
+        ),  # malformed
+        ({"type": "object", "patternProperties": {"^a": {"type": "integer"}}}, nw.Map(nw.String(), nw.Int64())),
+        (
+            {"type": "object", "patternProperties": {"^a": {"type": "integer"}}, "additionalProperties": False},
+            nw.Map(nw.String(), nw.Int64()),
+        ),
+        ({"type": "object", "properties": {}, "additionalProperties": True}, nw.Struct([])),  # `extra="allow"` model
         (
             json_object_schema({"a": {"type": "integer"}, "b": json_object_schema({"c": {"type": "string"}})}),
             nw.Struct([nw.Field("a", nw.Int64()), nw.Field("b", nw.Struct([nw.Field("c", nw.String())]))]),
@@ -153,12 +184,18 @@ def test_jsonschema_step_datetime_metadata(pipeline: ParserPipeline) -> None:
         ({"anyOf": [_DATE_TIME, {"type": "null"}]}, _UTC),
         ({"type": "array", "items": _DATE_TIME}, nw.List(_UTC)),
         ({"type": "array", "prefixItems": [_DATE_TIME] * 2}, nw.Array(_UTC, shape=2)),
+        ({"type": "object", "additionalProperties": _DATE_TIME}, nw.Map(nw.String(), _UTC)),
         ({"allOf": [_DATE_TIME]}, _UTC),
     ],
 )
 def test_jsonschema_step_forwards_metadata(pipeline: ParserPipeline, schema: dict[str, Any], expected: DType) -> None:
     metadata: FieldMetadata = {"anyschema": {"time_zone": "UTC"}}
     assert pipeline.parse(schema, (), metadata) == expected
+
+
+def test_jsonschema_step_field_constraints_do_not_reach_map_values() -> None:
+    schema = {"type": "object", "additionalProperties": {"type": "integer"}}
+    assert make_pipeline().parse(schema, (Ge(0),), {}) == nw.Map(nw.String(), nw.Int64())
 
 
 def test_jsonschema_step_forwards_metadata_to_decimal(pipeline: ParserPipeline) -> None:
@@ -207,6 +244,23 @@ def test_jsonschema_step_nested_field_metadata(pipeline: ParserPipeline) -> None
             "additional items",
         ),
         ({"type": "array", "prefixItems": [{"type": "integer"}, {"type": "string"}]}, "Tuple with mixed types"),
+        (
+            {"type": "object", "patternProperties": {"^a": {"type": "integer"}, "^b": {"type": "string"}}},
+            "Mapping with mixed value types",
+        ),
+        (
+            {
+                "allOf": [
+                    {"type": "object", "patternProperties": {"^a": {"type": "integer"}}},
+                    {"patternProperties": {"^b": {"type": "string"}}},
+                ]
+            },
+            "Mapping with mixed value types",
+        ),
+        (
+            {"type": "object", "additionalProperties": {"type": "integer"}, "propertyNames": {"type": "null"}},
+            "Map keys cannot be Object",
+        ),
         ({"allOf": [{"anyOf": [_A, _B]}, {"anyOf": [_B]}]}, "more than one `anyOf`"),
         ({"allOf": [{"oneOf": [_A]}, {"allOf": [{"oneOf": [_B]}]}]}, "more than one `oneOf`"),
         ({"allOf": [{"anyOf": [_A]}], "anyOf": [_B]}, "more than one `anyOf`"),

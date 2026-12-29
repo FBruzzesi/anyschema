@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from datetime import date
+from datetime import date, datetime
 from decimal import Decimal  # noqa: TC003 (pydantic resolves annotations at runtime)
 from enum import Enum, IntEnum, IntFlag
 from importlib.metadata import version
@@ -206,19 +206,28 @@ class _RoundTripModel(BaseModel):
     maybe_status: _RoundTripStatus | None
     pair_of_addresses: tuple[_RoundTripAddress, _RoundTripAddress]
     small: int | None = Field(json_schema_extra={"anyschema": {"dtype": "Int32"}})  # override keeps the null
+    stock: dict[str, PositiveInt]
+    maybe_stock: dict[str, int | None] | None
+    address_by_name: dict[str, _RoundTripAddress]
+    address_by_code: dict[Annotated[str, Field(pattern="^a")], _RoundTripAddress]
+
+
+class _RoundTripMapKeys(BaseModel):
+    """Keys that Pydantic describes with `propertyNames`."""
+
+    by_role: dict[Literal["admin", "user"], int]
+    by_const: dict[Literal["admin"], int]
+    by_status: dict[_RoundTripStatus, int]
+    by_level: dict[_RoundTripLevel, int]
+    by_date: dict[date, int]
+    by_datetime: dict[datetime, int] = Field(json_schema_extra={"anyschema": {"time_zone": "UTC"}})
+    by_bytes: dict[bytes, int]
 
 
 class _RoundTripLink(BaseModel):
     """Instance data that looks like a `$ref` is not a reference."""
 
     target: dict[str, Any] = Field(default={"$ref": "https://example.com/a.json"})
-
-
-class _RoundTripTree(BaseModel):
-    """Self-referencing model: its JSON Schema has a root `$ref`, and the recursion sits in `dict` values."""
-
-    name: str
-    children: dict[str, _RoundTripTree]
 
 
 class _RoundTripRecursiveWithDtype(BaseModel):
@@ -228,18 +237,23 @@ class _RoundTripRecursiveWithDtype(BaseModel):
     child: _RoundTripRecursiveWithDtype | None = Field(None, json_schema_extra={"anyschema": {"dtype": "String"}})
 
 
+_REQUIRES_PYDANTIC_2_11 = pytest.mark.skipif(
+    parse_version(version("pydantic")) < (2, 11),
+    reason="Older versions emit no `additionalProperties` for `Any` values",
+)
+_REQUIRES_PYDANTIC_2_10_3 = pytest.mark.skipif(
+    parse_version(version("pydantic")) < (2, 10, 3), reason="Older versions emit no `propertyNames` for some keys"
+)
 _ROUND_TRIP_MODELS: list[type[BaseModel] | Any] = [
     PydanticStudent,
     PydanticEventWithTimeMetadata,
     PydanticEventWithXAnyschema,
     _RoundTripModel,
+    pytest.param(_RoundTripMapKeys, marks=_REQUIRES_PYDANTIC_2_10_3),
     pytest.param(
         _RoundTripLink,
-        marks=pytest.mark.skipif(
-            parse_version(version("pydantic")) < (2, 9), reason="`model_json_schema()` raises on a `$ref` default"
-        ),
+        marks=_REQUIRES_PYDANTIC_2_11,
     ),
-    _RoundTripTree,
     _RoundTripRecursiveWithDtype,
 ]
 
@@ -311,6 +325,8 @@ _REQUIRES_PYDANTIC_2_9 = pytest.mark.skipif(
         (Literal[_RoundTripColor.RED], nw.Enum(["red", "blue"]), nw.Enum(["red"])),
         (_IntList, nw.Struct([nw.Field("root", nw.List(nw.Int64()))]), nw.List(nw.Int64())),
         (_Point, nw.List(nw.Object()), nw.Array(nw.Int64(), shape=2)),
+        (dict[int, str], nw.Map(nw.Int64(), nw.String()), nw.Map(nw.String(), nw.String())),
+        pytest.param(dict, nw.Struct([]), nw.Map(nw.String(), nw.Object()), marks=_REQUIRES_PYDANTIC_2_11),
     ],
 )
 def test_documented_dtype_differences_from_model(tp: Any, from_model: DType, from_json: DType) -> None:
@@ -326,7 +342,6 @@ def test_documented_dtype_differences_from_model(tp: Any, from_model: DType, fro
         (_MixedPoint, nw.List(nw.Object()), None),
         (Union[float, str], None, nw.Decimal()),
         (Literal[1, 2.5], None, nw.Float64()),  # pyright: ignore[reportInvalidTypeForm]  # pyrefly: ignore[invalid-literal]
-        (Any, None, nw.Object()),
         (set[int], None, nw.List(nw.Int64())),
         (AwareDatetime, None, nw.Datetime()),
     ],
@@ -358,10 +373,15 @@ class _RecursiveNode(BaseModel):
     child: _RecursiveNode | None = None
 
 
+class _RecursiveDictNode(BaseModel):
+    children: dict[str, _RecursiveDictNode]
+
+
 @pytest.mark.parametrize(
     "spec",
     [
         _RecursiveNode.model_json_schema(),
+        _RecursiveDictNode.model_json_schema(),
         json_object_schema({"self": {"$ref": "#"}}),
         {
             "allOf": [{"$ref": "#/$defs/Node"}],
@@ -372,6 +392,11 @@ class _RecursiveNode(BaseModel):
 def test_recursive_json_schema_is_rejected(spec: dict[str, object]) -> None:
     with pytest.raises(UnsupportedDTypeError, match="Recursive JSON Schema reference"):
         AnySchema(spec=spec)
+
+
+def test_recursive_dict_model_is_rejected() -> None:
+    with pytest.raises(UnsupportedDTypeError, match="Recursive type"):
+        AnySchema(spec=_RecursiveDictNode)
 
 
 def test_dtype_override_skips_conflicting_all_of() -> None:

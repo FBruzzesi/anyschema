@@ -22,12 +22,22 @@ __all__ = (
     "extract_field_metadata",
     "is_null_only",
     "is_subschema_mapping",
+    "map_key_schema",
+    "map_value_schemas",
     "merge_all_of",
     "union_branches",
 )
 
-_SUBSCHEMA_KEYWORDS: Final = frozenset({"items", "prefixItems", "anyOf", "oneOf", "allOf"})
-"""Keywords besides `properties` whose subschemas are inlined.
+_NAMED_SUBSCHEMAS_KEYWORDS: Final = frozenset({"properties", "patternProperties"})
+"""Keywords that map names (or patterns) to subschemas. The others hold one subschema or a list."""
+
+_MAP_KEYWORDS: Final = frozenset({"additionalProperties", "patternProperties", "propertyNames"})
+"""Keywords that hold the key and value schemas of a mapping. Ignored next to `properties`."""
+
+_SUBSCHEMA_KEYWORDS: Final = (
+    frozenset({"items", "prefixItems", "anyOf", "oneOf", "allOf", "properties"}) | _MAP_KEYWORDS
+)
+"""Keywords whose subschemas are inlined.
 
 `default`, `examples`, `const` and `enum` are left out: they hold instance data, where a `"$ref"` key is not a
 reference.
@@ -46,8 +56,8 @@ def is_subschema_mapping(value: object) -> TypeIs[JsonSchema]:
 class RefInliner:
     """Replaces the local `$ref`s of a JSON Schema document with the definitions they point to.
 
-    Keywords next to a `$ref` override the referenced ones, except `properties`, which are merged. The definition's
-    `title`, `description` and anyschema metadata are dropped.
+    Keywords next to a `$ref` override the referenced ones, except `properties` and `patternProperties`, which are
+    merged by name. The definition's `title`, `description` and anyschema metadata are dropped.
 
     Arguments:
         root: The document that `$ref` pointers are resolved against.
@@ -95,9 +105,13 @@ class RefInliner:
             if ref not in self._inlined_definitions:
                 self._inlined_definitions[ref] = self._inline_schema(self._definition(ref))
             return _merge_keywords(self._inlined_definitions[ref], self._inline_schema(_without(schema, {"$ref"})))
-        inlined_keywords = {keyword: self.inline(schema[keyword]) for keyword in _SUBSCHEMA_KEYWORDS & schema.keys()}
-        if is_subschema_mapping(properties := schema.get("properties")):
-            inlined_keywords["properties"] = {name: self.inline(subschema) for name, subschema in properties.items()}
+        inlined_keywords: dict[str, object] = {}
+        for keyword in _dtype_keywords(schema):
+            subschemas = schema[keyword]
+            if keyword in _NAMED_SUBSCHEMAS_KEYWORDS and is_subschema_mapping(subschemas):
+                inlined_keywords[keyword] = {name: self.inline(subschema) for name, subschema in subschemas.items()}
+            else:
+                inlined_keywords[keyword] = self.inline(subschemas)
         return {**schema, **inlined_keywords}
 
     def _is_recursive(self, ref: str) -> bool:
@@ -115,6 +129,33 @@ class RefInliner:
         return False
 
 
+def _dtype_keywords(schema: JsonSchema) -> frozenset[str]:
+    """Return the keywords of `schema` whose subschemas affect its dtype: a recursive `$ref` in others is harmless."""
+    keywords = _SUBSCHEMA_KEYWORDS & schema.keys()
+    return keywords - _MAP_KEYWORDS if "properties" in schema else keywords
+
+
+def map_key_schema(schema: JsonSchema) -> JsonSchema:
+    """Return the key schema of a mapping: its `propertyNames`, as a string unless they set a `type`."""
+    property_names = schema.get("propertyNames")
+    return {"type": "string", **(property_names if is_subschema_mapping(property_names) else {})}
+
+
+def map_value_schemas(schema: JsonSchema) -> list[JsonSchema]:
+    """Return the value schemas of a mapping, such as `dict[str, T]`. Empty for an object with `properties`."""
+    if "properties" in schema:
+        return []
+    # Pydantic emits `patternProperties` when the key type has a `pattern`, `additionalProperties` otherwise.
+    by_pattern = schema.get("patternProperties")
+    subschemas = [*by_pattern.values()] if is_subschema_mapping(by_pattern) else []
+    subschemas.append(schema.get("additionalProperties"))
+    return [
+        {} if subschema is True else subschema
+        for subschema in subschemas
+        if subschema is True or is_subschema_mapping(subschema)
+    ]
+
+
 def _iter_refs(value: object) -> Iterator[str]:
     """Yield the `$ref`s in a subschema or a list of subschemas, without following them."""
     if isinstance(value, list):
@@ -123,10 +164,11 @@ def _iter_refs(value: object) -> Iterator[str]:
     elif is_subschema_mapping(value):
         if isinstance(ref := value.get("$ref"), str):
             yield ref
-        if is_subschema_mapping(properties := value.get("properties")):
-            yield from _iter_refs(list(properties.values()))
-        for keyword in _SUBSCHEMA_KEYWORDS & value.keys():
-            yield from _iter_refs(value[keyword])
+        for keyword in _dtype_keywords(value):
+            subschemas = value[keyword]
+            if keyword in _NAMED_SUBSCHEMAS_KEYWORDS and is_subschema_mapping(subschemas):
+                subschemas = list(subschemas.values())
+            yield from _iter_refs(subschemas)
 
 
 def _without(schema: JsonSchema, keywords: Collection[str]) -> JsonSchema:
@@ -173,12 +215,11 @@ def extract_field_metadata(schema: object) -> FieldMetadata:
 
 
 def _merge_keywords(base: JsonSchema, overrides: JsonSchema) -> JsonSchema:
-    """Merge two schemas. `overrides` wins on conflicts, except for `properties`, which are merged by name."""
+    """Merge two schemas. `overrides` wins, but `properties` and `patternProperties` are merged by name."""
     merged = {**base, **overrides}
-    if is_subschema_mapping(base_properties := base.get("properties")) and is_subschema_mapping(
-        override_properties := overrides.get("properties")
-    ):
-        merged["properties"] = {**base_properties, **override_properties}
+    for keyword in _NAMED_SUBSCHEMAS_KEYWORDS & base.keys() & overrides.keys():
+        if is_subschema_mapping(base[keyword]) and is_subschema_mapping(overrides[keyword]):
+            merged[keyword] = {**base[keyword], **overrides[keyword]}
     return merged
 
 
@@ -212,8 +253,7 @@ def conflicting_all_of_keyword(schema: JsonSchema) -> str | None:
 def union_branches(schema: JsonSchema) -> list[JsonSchema] | None:
     """Return the branches of `anyOf`, `oneOf` or a `type` list, or the merged `allOf` as a single branch, else None.
 
-    Each branch also gets the keywords next to the union. Its own keywords win, except for `properties`, which are
-    merged.
+    Each branch also gets the keywords next to the union, merged as in `_merge_keywords`: its own win.
     """
     for keyword in ("anyOf", "oneOf"):
         if isinstance(branches := schema.get(keyword), list):

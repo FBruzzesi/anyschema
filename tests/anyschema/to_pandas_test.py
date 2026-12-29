@@ -8,6 +8,7 @@ import pyarrow as pa
 import pytest
 
 from anyschema import AnySchema
+from anyschema.exceptions import UnsupportedDTypeError
 
 if TYPE_CHECKING:
     from narwhals.typing import DTypeBackend
@@ -205,4 +206,14 @@ def test_to_pandas_object_in_map_raises() -> None:
     schema = AnySchema(spec=nw.Schema({"a": nw.Map(nw.String(), nw.Object())}))
 
     with pytest.raises(NotImplementedError, match="Object"):
+        schema.to_pandas()
+
+
+@pytest.mark.parametrize(
+    "dtype", [nw.Int128(), nw.UInt128(), nw.Unknown(), nw.List(nw.Int128), nw.Map(nw.String(), nw.UInt128())]
+)
+def test_to_pandas_unsupported_dtype_raises(dtype: nw.dtypes.DType) -> None:
+    schema = AnySchema(spec=nw.Schema({"x": dtype}))
+
+    with pytest.raises(UnsupportedDTypeError, match=r"has no pandas equivalent \(field 'x'\)"):
         schema.to_pandas()

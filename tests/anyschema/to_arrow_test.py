@@ -11,6 +11,7 @@ from pydantic import BaseModel
 from pydantic import Field as PydanticField
 
 from anyschema import AnySchema
+from anyschema.exceptions import UnsupportedDTypeError
 
 if TYPE_CHECKING:
     from anyschema.typing import Spec
@@ -185,4 +186,14 @@ def test_to_arrow_object_in_map_raises() -> None:
     schema = AnySchema(spec=Schema({"a": nw.Map(nw.String(), nw.Object())}))
 
     with pytest.raises(NotImplementedError, match="Object"):
+        schema.to_arrow()
+
+
+@pytest.mark.parametrize(
+    "dtype", [nw.Int128(), nw.UInt128(), nw.Unknown(), nw.List(nw.Int128), nw.Map(nw.String(), nw.UInt128())]
+)
+def test_to_arrow_unsupported_dtype_raises(dtype: nw.dtypes.DType) -> None:
+    schema = AnySchema(spec=nw.Schema({"x": dtype}))
+
+    with pytest.raises(UnsupportedDTypeError, match=r"has no PyArrow equivalent \(field 'x'\)"):
         schema.to_arrow()

@@ -119,6 +119,18 @@ POLARS_MIN_VERSION_BY_DTYPE: Final[Mapping[type[DType], VersionTuple]] = {
 }
 
 
+_NO_ARROW_EQUIVALENT: Final = (nw.Int128, nw.UInt128, nw.Unknown)
+"""Dtypes for which narwhals raises a bare `AssertionError` when it converts to pyarrow or pandas."""
+
+
+def _check_arrow_equivalents(schema: Schema, *, backend: str) -> None:
+    """Raise `UnsupportedDTypeError` if a dtype in `schema`, at any nesting level, is in `_NO_ARROW_EQUIVALENT`."""
+    for name, dtype in schema.items():
+        if any(issubclass(nested_dtype.base_type(), _NO_ARROW_EQUIVALENT) for nested_dtype in _iter_dtypes(dtype)):
+            msg = f"{dtype} has no {backend} equivalent (field '{name}')"
+            raise UnsupportedDTypeError(msg)
+
+
 # `TypeGuard`, not `TypeIs`: a naive `Datetime` returns False.
 def _is_tz_aware_datetime(dtype: IntoDType) -> TypeGuard[nw.Datetime]:
     return isinstance(dtype, nw.Datetime) and dtype.time_zone is not None
@@ -649,6 +661,10 @@ class AnySchema:
         Returns:
             The converted pyarrow schema.
 
+        Raises:
+            UnsupportedDTypeError: If a dtype, at any nesting level, is Int128, UInt128 or Unknown.
+            NotImplementedError: If a dtype, at any nesting level, is Object.
+
         Examples:
             >>> from anyschema import AnySchema
             >>> from pydantic import BaseModel
@@ -669,6 +685,7 @@ class AnySchema:
         """
         import pyarrow as pa
 
+        _check_arrow_equivalents(self._nw_schema, backend="PyArrow")
         # NOTE: narwhals cannot convert Enum to pyarrow, but converts Categorical to an Arrow dictionary.
         arrow_schema = Schema(
             {name: _enums_to_categorical(dtype) for name, dtype in self._nw_schema.items()}
@@ -694,6 +711,10 @@ class AnySchema:
         Returns:
             The converted pandas schema.
 
+        Raises:
+            UnsupportedDTypeError: If a dtype, at any nesting level, is Int128, UInt128 or Unknown.
+            NotImplementedError: If a nested dtype is Object.
+
         Examples:
             >>> from anyschema import AnySchema
             >>> from pydantic import BaseModel
@@ -709,6 +730,7 @@ class AnySchema:
             >>> schema.to_pandas(dtype_backend=("pyarrow", "numpy_nullable", "pyarrow", None))
             {'id': 'Int64[pyarrow]', 'username': 'string', 'email': string[pyarrow], 'is_active': 'bool'}
         """
+        _check_arrow_equivalents(self._nw_schema, backend="pandas")
         # NOTE: narwhals cannot convert a nested Enum.
         nw_schema = Schema(
             {

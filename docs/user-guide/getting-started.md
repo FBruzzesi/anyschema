@@ -590,7 +590,7 @@ Not every backend supports every dtype: polars needs version 1.18 for `Int128`, 
 `Float16` and 2.0 for `Map`, and DuckDB and PySpark have no `Float16`. These raise `UnsupportedDTypeError`.
 `Object` (from `Any`) works in polars at any depth and in pandas only at the top level. DuckDB, Ibis and PySpark raise
 `UnsupportedDTypeError` for it. PyArrow, and pandas for a nested `Object` such as `dict[str, Any]`, raise
-`NotImplementedError`.
+`NotImplementedError`. PyArrow and pandas raise `UnsupportedDTypeError` for `Int128`, `UInt128` and `Unknown`.
 
 ## Working with (Integer) Constraints
 

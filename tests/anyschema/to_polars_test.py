@@ -86,9 +86,10 @@ def test_float16_to_polars() -> None:
 
 @pytest.mark.skipif(POLARS_MIN_VERSION_BY_DTYPE[nw.Map] > POLARS_VERSION, reason="`Map` needs polars>=2.0")
 def test_map_to_polars() -> None:
-    spec = Schema({"m": nw.Map(nw.String(), nw.Int64())})
+    spec = Schema({"m": nw.Map(nw.String(), nw.Int64()), "o": nw.Map(nw.String(), nw.Object())})
 
-    assert AnySchema(spec=spec).to_polars() == pl.Schema({"m": pl.Map(pl.String(), pl.Int64())})
+    expected = pl.Schema({"m": pl.Map(pl.String(), pl.Int64()), "o": pl.Map(pl.String(), pl.Object())})
+    assert AnySchema(spec=spec).to_polars() == expected
 
 
 @pytest.mark.thread_unsafe(reason="patches polars.__version__")

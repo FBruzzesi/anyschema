@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import json
+from typing import Any
 
 import pytest
 
@@ -131,9 +132,13 @@ def test_jsonschema_adapter_inlines_map_keys_and_values() -> None:
     assert next(jsonschema_adapter(spec))[1] == expected
 
 
-def test_jsonschema_adapter_ignores_additional_properties_next_to_properties() -> None:
+@pytest.mark.parametrize(
+    "extras",
+    [{"additionalProperties": {"$ref": "#/$defs/Node"}}, {"patternProperties": {"^a": {"$ref": "#/$defs/Node"}}}],
+)
+def test_jsonschema_adapter_ignores_map_values_next_to_properties(extras: dict[str, Any]) -> None:
     # `__pydantic_extra__: dict[str, Node]` in `Node`: extras are not converted, so `Node` is not recursive.
-    node = json_object_schema({}, additionalProperties={"$ref": "#/$defs/Node"})
+    node = json_object_schema({}, **extras)
     spec = json_object_schema({"children": {"$ref": "#/$defs/Node"}}, **{"$defs": {"Node": node}})
     assert next(jsonschema_adapter(spec))[1] == node
 

@@ -356,6 +356,13 @@ def test_parse_invalid_mapping_raises(input_type: Any, match: str) -> None:
         pipeline.parse(input_type, (), {})
 
 
+@pytest.mark.parametrize("input_type", [dict[str, set[int]], dict[frozenset[int], int]])
+def test_parse_mapping_with_unsupported_item_raises(input_type: Any) -> None:
+    pipeline = make_pipeline()
+    with pytest.raises(NotImplementedError, match="No parser in the pipeline could handle type"):
+        pipeline.parse(input_type, (), {})
+
+
 @dataclass
 class AddressDataclass:
     street: str

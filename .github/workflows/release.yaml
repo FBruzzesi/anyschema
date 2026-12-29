@@ -20,9 +20,14 @@ jobs:
         uses: astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d # v10.4.0
       - name: Build
         run: uv build
+      # Running the file as a script would import `tests/anyschema` and never call the test.
       - name: Smoke test (wheel)
-        run: uv run --isolated --no-project --with dist/*.whl tests/version_test.py
+        run: >-
+          uv run --isolated --no-project --with dist/*.whl
+          python -c "from tests.version_test import test_version_matches_pyproject as test; test()"
       - name: Smoke test (source distribution)
-        run: uv run --isolated --no-project --with dist/*.tar.gz tests/version_test.py
+        run: >-
+          uv run --isolated --no-project --with dist/*.tar.gz
+          python -c "from tests.version_test import test_version_matches_pyproject as test; test()"
       - name: Publish
         run: uv publish --trusted-publishing always

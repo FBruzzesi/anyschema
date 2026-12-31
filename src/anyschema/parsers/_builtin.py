@@ -154,7 +154,8 @@ class PyTypeStep(ParserStep):
         inner_dtype = self.pipeline.parse(args[0], constraints=constraints, metadata=metadata, strict=True)
 
         if origin is tuple and args[-1] is not Ellipsis:  # Fixed length: `tuple[T, T]`
-            if len(set(args)) != 1:
+            # Compare dtypes, not types: two `WithAnySchema(dtype="Int8")` markers are not equal.
+            if any(self.pipeline.parse(arg, constraints, metadata) != inner_dtype for arg in args[1:]):
                 msg = f"Tuple with mixed types is not supported: {input_type}"
                 raise UnsupportedDTypeError(msg)
             return nw.Array(inner_dtype, shape=len(args))

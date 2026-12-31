@@ -1,11 +1,14 @@
 from __future__ import annotations
 
-from typing import Annotated, Any
+from typing import Annotated, Any, ForwardRef, Optional, Union
 
 import narwhals as nw
 import pytest
+from annotated_types import Gt
 
-from anyschema.parsers import AnnotatedStep, ParserPipeline, PyTypeStep
+from anyschema import WithAnySchema
+from anyschema.parsers import AnnotatedStep, ForwardRefStep, ParserPipeline, PyTypeStep
+from anyschema.parsers._annotated import extract_field_markers, field_contains_none
 
 
 @pytest.fixture(scope="module")
@@ -71,3 +74,70 @@ def test_parse_annotated_with_class_metadata(annotated_parser: AnnotatedStep) ->
 def test_parse_annotated_with_callable_metadata(annotated_parser: AnnotatedStep) -> None:
     result = annotated_parser.parse(Annotated[int, lambda x: x > 0], (), {})
     assert result == nw.Int64()
+
+
+A = WithAnySchema(description="a")
+B = WithAnySchema(custom={"foo": "b"})
+D = WithAnySchema(dtype="Int32")
+
+
+@pytest.mark.parametrize(
+    ("tp", "expected_type", "expected_markers", "expected_nullable"),
+    [
+        (int, int, (), False),
+        (Optional[int], Optional[int], (), True),
+        (Annotated[int, Gt(0)], Annotated[int, Gt(0)], (), False),
+        (Annotated[int, A], int, (A,), False),
+        (Annotated[int, A, B, D], int, (A, B, D), False),
+        (Annotated[int, Gt(0), A], Annotated[int, Gt(0)], (A,), False),
+        (Annotated[int, A] | None, Optional[int], (A,), True),  # pyright: ignore[reportOperatorIssue]
+        (Optional[Annotated[int, Gt(0), A]], Optional[Annotated[int, Gt(0)]], (A,), True),
+        (Annotated[int | None, A], Optional[int], (A,), True),
+        (Annotated[Annotated[int, A] | None, B], Optional[int], (A, B), True),
+        (Annotated[Annotated[int, D, A], B], int, (D, A, B), False),
+        # `Annotated` layers after the `| None` are field level; a second `| None` layer is not.
+        (Annotated[Annotated[Annotated[int, A] | None, B] | None, D], Optional[Annotated[int, A]], (B, D), True),
+        # Nested markers are untouched
+        (list[Annotated[int, A]], list[Annotated[int, A]], (), False),
+        (Annotated[list[Annotated[int, D]], A], list[Annotated[int, D]], (A,), False),
+        # Unsupported unions are untouched (UnionTypeStep raises later)
+        (Union[Annotated[int, A], str], Union[Annotated[int, A], str], (), False),
+    ],
+)
+def test_extract_field_markers(
+    tp: Any, expected_type: Any, expected_markers: tuple[Any, ...], *, expected_nullable: bool
+) -> None:
+    result_type, markers = extract_field_markers(tp)
+    assert result_type == expected_type
+    assert markers == expected_markers
+    assert field_contains_none(result_type) is expected_nullable
+
+
+def test_extract_field_markers_returns_input_unchanged_without_markers() -> None:
+    tp = int | None
+    assert extract_field_markers(tp)[0] is tp
+
+
+REF = ForwardRef("Annotated[int, D]")
+OPTIONAL_REF = ForwardRef("Annotated[Optional[Annotated[int, D]], Gt(0)]")
+INT_REF = ForwardRef("int")
+
+
+@pytest.mark.parametrize(
+    ("tp", "expected_type", "expected_markers"),
+    [
+        (REF, int, (D,)),
+        (Optional[REF], Optional[int], (D,)),  # pyrefly: ignore[not-a-type]
+        (Annotated[REF, A], int, (D, A)),  # pyrefly: ignore[not-a-type]
+        # Only one `| None` layer is field level, also across a reference.
+        (Optional[OPTIONAL_REF], Optional[Annotated[Optional[Annotated[int, D]], Gt(0)]], ()),  # pyrefly: ignore[not-a-type]
+        (Optional[INT_REF], Optional[int], ()),  # pyrefly: ignore[not-a-type]
+        (ForwardRef("Missing"), ForwardRef("Missing"), ()),
+    ],
+)
+def test_extract_field_markers_resolves_field_level_forward_refs(
+    tp: Any, expected_type: Any, expected_markers: tuple[Any, ...]
+) -> None:
+    result_type, markers = extract_field_markers(tp, ForwardRefStep(localns={"D": D}).resolve)
+    assert result_type == expected_type
+    assert markers == expected_markers

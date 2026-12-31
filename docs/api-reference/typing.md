@@ -9,6 +9,7 @@ The following type aliases are used throughout the anyschema codebase:
       show_source: false
       members:
         - Adapter
+        - AnySchemaMetadata
         - FieldSpec
         - FieldSpecIterable
         - IntoOrderedDict

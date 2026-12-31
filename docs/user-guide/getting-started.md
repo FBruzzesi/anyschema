@@ -347,6 +347,8 @@ ignored, as for a nested model. A recursive `$ref` raises `UnsupportedDTypeError
 
     - `model_json_schema()` names fields by their alias. Pass `by_alias=False` to keep the Python field names.
     - Custom `json_schema_extra` keys outside `anyschema`/`x-anyschema` are not read into the field metadata.
+    - Pydantic does not write [`WithAnySchema`][anyschema.WithAnySchema] markers to the JSON Schema. Use
+        `json_schema_extra={"anyschema": {...}}` to keep that metadata.
 
 Each property subschema is converted by the [`JsonSchemaStep`][api-jsonschema-step] parser step, which recurses
 through the pipeline for nested subschemas. To customize how a fragment is converted (e.g. map
@@ -638,6 +640,28 @@ print(schema.to_polars())
 ```
 
 Bounds can be fractional: `Gt(-1.5)` allows `-1`, so it gives a signed integer.
+
+### Overriding dtypes and metadata with `Annotated`
+
+The [`WithAnySchema`][anyschema.WithAnySchema] marker sets a field dtype and metadata directly in the annotation,
+for any spec (including TypedDict and plain dicts):
+
+```python exec="true" source="above" result="python" session="annotated-markers-intro"
+from typing import Annotated
+
+from anyschema import AnySchema, WithAnySchema
+
+schema = AnySchema(
+    spec={
+        "id": Annotated[int, WithAnySchema(dtype="Int32")],
+        "email": Annotated[str, WithAnySchema(unique=True)],
+    }
+)
+print(schema.to_polars())
+print(schema.fields["email"].unique)
+```
+
+See [Annotated markers](metadata.md#annotated-markers) for composition, conflict and nullability rules.
 
 ## Enums and literals
 
